@@ -177,7 +177,7 @@ This shows what tuning can achieve. It is not a target or a set of values to cop
 
 - **Hardware:** 12 GB NVIDIA RTX 3060, 8-core CPU, 32 GB RAM, Linux, with the monitor on integrated graphics.
 - **Choice:** llama.cpp b13171 (CUDA) with Qwen4 35B A3B, an MoE model, at UD-IQ1_M compression and 128K context. Despite the heavy compression, it won a test of eight options between 9B and 35B.
-- **Not directly comparable:** these agent results came from a full agent app that shortens old messages as the chat grows. The `agent` test in this kit uses a simpler built-in agent, so expect different numbers.
+- **Not directly comparable:** the agent results in the eight-model table came from a full agent app that shortens old messages as the chat grows. The `agent` test in this kit uses a simpler built-in agent, so expect different numbers.
 - **Tuning:** experts for 12 layers in RAM, a 1 GiB expert cache on the GPU, and MTP drafting 2 tokens ahead.
 
 | Model | Agent: files right, time | Quality | Writing at 128K | GPU memory at 128K |
@@ -191,16 +191,21 @@ This shows what tuning can achieve. It is not a target or a set of values to cop
 | Gemma 4 12B Q4_K_XL | 0 of 12, 10 min | 42/54 | 24 tokens/s | 8.6 GB |
 | Bonsai 2.5 27B | 6 of 12, 22 min | 45/54 | 15 tokens/s (at 112K) | 11.4 GB (at 112K) |
 
-The winner, before and after tuning:
+The winner, before and after tuning, measured later with the tests in this kit:
 
-| With a ~121K-token chat | Before tuning | After tuning |
+| | Untuned | Tuned |
 | --- | --- | --- |
-| Writing | 64 tokens/s | 89 tokens/s |
-| Reading | 1,056 tokens/s | 793 tokens/s |
-| GPU memory | 11,859 MiB | 11,659 MiB |
-| RAM | about 1 GB | about 10 GB, mostly reclaimable file cache |
+| Writing, 32K chat | 72.5 tokens/s | 108.0 tokens/s |
+| Writing, 128K chat | 64.7 tokens/s | 83.5 tokens/s |
+| Reading, 128K chat | 1,063 tokens/s | 816 tokens/s |
+| Wait to open a full 128K chat | 1 min 55 s | 2 min 29 s |
+| Agent job | 12 of 12 in 98 s | 12 of 12 in 116 s |
+| Quality | 48/54 | 49/54 |
+| Four short chats at once, all together | 149.8 tokens/s | 124.2 tokens/s |
+| GPU memory, 128K chat | 11,858 MiB | 11,642 MiB |
+| RAM, 128K chat | 1.6 GB | 11.2 GB, mostly reclaimable file cache |
 
-Offloading alone was slower than the baseline, and drafting without the cache gained little. The combination is what paid off. The agent and quality tests weren't repeated after tuning, which is why this process now asks for it.
+Offloading alone was slower than the baseline, and drafting without the cache gained little. The combination is what paid off. It wrote 29 to 49% faster in one chat, but read more slowly, took slightly longer on the agent job and was slower with several chats at once. Weigh that against how I'll use the model: ask whether it will mostly read, mostly write or serve several chats.
 
 ## Finish with
 

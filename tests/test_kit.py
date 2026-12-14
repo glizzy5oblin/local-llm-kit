@@ -2,7 +2,7 @@
 import json, os, shutil, socket, subprocess, sys, tempfile, unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, os.path.join(ROOT, "bench"))
-import bench, quality, sandbox
+import bench, quality, sandbox, tasks_tools
 from tasks_text import rcheck
 
 class Kit(unittest.TestCase):
@@ -68,6 +68,11 @@ class Kit(unittest.TestCase):
     def test_spill_warning(self):
         self.assertIn("doesn't fit", bench.spill_note(11000, 3000, [])); self.assertIn("on purpose", bench.spill_note(11000, 3000, ["--n-cpu-moe", "12"]))
         for own, shared in ((11000, 200), (300, 9000), (None, None), (11000, None)): self.assertIsNone(bench.spill_note(own, shared, []))
+
+    def test_exact_fahrenheit_is_accepted(self):
+        check = next(c for i, _, c in tasks_tools.T if i == "weather3"); e = tasks_tools.Env()
+        for c in ("Oslo", "Cairo", "Lima"): e.call("get_weather", {"city": c, "unit": "celsius"})
+        for t, ok in (("Lima, 75.2 °F", True), ("Lima, about 75°F", True), ("Lima, 24 °C", False), ("Cairo, 75 °F", False)): self.assertEqual(bool(check(e, t)), ok, t)
 
     def test_answer_formats(self):
         for t in ("ANSWER: 250", "ANSWER: **250**", "ANSWER: 250 euros", r"so \boxed{250}"): self.assertTrue(rcheck(t, "250"), t)

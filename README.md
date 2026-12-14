@@ -48,9 +48,29 @@ Measured on an RTX 3060 12 GB with 32 GB of RAM, before tuning:
 | Gemma 4 12B Q4_K_XL | 0 of 12, 10 min | 42/54 | 24 tokens/s | 8.6 GB |
 | Bonsai 2.5 27B | 6 of 12, 22 min | 45/54 | 15 tokens/s (at 112K) | 11.4 GB (at 112K) |
 
-Tuning then raised the winner's writing speed in a nearly full 128K chat from 64 to 89 tokens per second. Reading got about 25% slower.
+This table came from an earlier version of the tests. Its agent test used a full agent app, and its quality marking was slightly stricter, so don't compare its agent times or quality scores with the ones below or your own.
 
-These came from an earlier version of the tests. Its agent test used a full agent app, and its quality marking was slightly stricter, so your numbers won't be directly comparable. Each test ran once, and results vary between runs.
+### The winner, before and after tuning
+
+Qwen4 35B IQ1_M on the same computer, measured with this version of the kit (llama.cpp b13171):
+
+| | Untuned | Tuned |
+| --- | --- | --- |
+| Writing, 32K chat | 72.5 tokens/s | 108.0 tokens/s |
+| Writing, 128K chat | 64.7 tokens/s | 83.5 tokens/s |
+| Reading, 128K chat | 1,063 tokens/s | 816 tokens/s |
+| Wait to open a full 128K chat | 1 min 55 s | 2 min 29 s |
+| Agent job | 12 of 12 in 98 s | 12 of 12 in 116 s |
+| Quality | 48/54 | 49/54 |
+| Four short chats at once, all together | 149.8 tokens/s | 124.2 tokens/s |
+| GPU memory, 128K chat | 11,858 MiB | 11,642 MiB |
+| RAM, 128K chat | 1.6 GB | 11.2 GB, mostly reclaimable file cache |
+
+Tuning made one chat write 29 to 49% faster without hurting the answers. The cost is slower reading, so the agent job, which is mostly reading, took slightly longer. It was also slower with several chats at once. It suits one chat that writes a lot.
+
+The settings were `--n-cpu-moe 12 --moe-cache-mib 1024 --spec-type draft-mtp --spec-draft-n-max 2 -ctkd q8_0 -ctvd q8_0 --spec-draft-n-ubatch 32`. They move part of the model to RAM, keep its busiest parts cached on the card, and use the space to draft two tokens ahead.
+
+Each test ran once, and results vary between runs. One quality answer was re-marked after a mistake in the check was fixed, using the same rule for both. The full set of tests took 69 minutes for the two versions.
 
 ## Run the tests yourself
 
@@ -74,7 +94,7 @@ If it's interrupted, run the same command again and it carries on where it stopp
 
 | System | Status |
 | --- | --- |
-| Linux with an NVIDIA card | The original tests were built and run here |
+| Linux with an NVIDIA card | Every test was run here with a 35B model |
 | Linux, CPU only | This version's scripts were tried here with a very small model |
 | Windows | Passes its automatic tests with a fake model, but not yet tried with a real one. See below. |
 | AMD, Intel, Apple Silicon | Should work with the right llama.cpp build, but not yet tried with a real model |
