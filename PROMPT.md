@@ -33,7 +33,9 @@ If there are both integrated and dedicated graphics, suggest running the monitor
 
 ## Step 2: Choose the engine
 
-Default to llama.cpp, using an official prebuilt release where one exists. If the latest release has no programs attached, its `nightly-tag.txt` names the build that does.
+Default to llama.cpp, using an official prebuilt release where one exists.
+
+Use build `b13171` or newer. Older builds, including the stable release v1.1.1 (`b12977`), make Qwen4 about half as fast in long chats on NVIDIA cards. If the latest stable release is older than that, download `b13171` from the llama.cpp releases page. Check the build with `llama-server --version`, and use the same one for testing, tuning and everyday use. Agent apps such as Hermes may bundle an older one, so connect the app to this server instead.
 
 | Hardware | Backend to try |
 | --- | --- |
