@@ -1,5 +1,5 @@
 """Tests start.py without a network, a GPU or a real model:  python3 -m unittest discover tests -v"""
-import contextlib, hashlib, io, json, os, shutil, sys, tarfile, tempfile, threading, unittest, zipfile
+import contextlib, hashlib, io, json, os, re, shutil, sys, tarfile, tempfile, threading, unittest, zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
@@ -26,14 +26,18 @@ class Hardware(unittest.TestCase):
         hw = start.detect(); self.assertGreater(hw["ram"], 500); self.assertGreater(hw["ram_free"], 0); self.assertIn(hw["os"], ("linux", "macos", "win")); start.choose_device(hw)
 
     def test_nvidia(self):
-        g = start.parse_nvidia("NVIDIA GeForce RTX 3060, 12288, 310, 8.6\nNVIDIA GeForce GTX 1070, 8192, 5, 6.1\n", "| Driver Version: 580.1   CUDA Version: 13.0 |")
-        self.assertEqual([(x["total"], x["free"], x["old"], x["cuda"]) for x in g], [(12288, 11978, False, (13, 0)), (8192, 8187, True, (13, 0))])
+        g = start.parse_nvidia("NVIDIA GeForce RTX 3060, 12288, 11819, 8.6\nNVIDIA GeForce GTX 1070, 8192, 8100, 6.1\n", "| Driver Version: 580.1   CUDA Version: 13.0 |")
+        self.assertEqual([(x["total"], x["free"], x["old"], x["cuda"]) for x in g], [(12288, 11819, False, (13, 0)), (8192, 8100, True, (13, 0))])
         self.assertEqual(start.parse_nvidia("NVIDIA-SMI has failed", ""), [])
+
+    def test_programs_on_the_card(self):
+        with mock.patch.object(start, "run", return_value="/usr/bin/small, 100\nC:\\Games\\big.exe, 900\nhidden, [N/A]\n"), mock.patch.object(shutil, "which", return_value="x"):
+            self.assertEqual(start.gpu_programs(), ["big.exe (900 MiB)", "small (100 MiB)"])
 
     def test_many_nvidia_cards(self):
         for name, total, cap, old in (("GeForce GTX 1050 Ti", 4096, 6.1, True), ("Tesla V100-SXM2-32GB", 32768, 7.0, True), ("GeForce GTX 1660", 6144, 7.5, False), ("GeForce RTX 4060 Laptop GPU", 8188, 8.9, False),
                                       ("GeForce RTX 4090", 24564, 8.9, False), ("GeForce RTX 5090", 32607, 12.0, False), ("RTX PRO 6000 Blackwell", 97887, 12.0, False)):
-            g, = start.parse_nvidia(f"NVIDIA {name}, {total}, 500, {cap}\n", "CUDA Version: 13.0"); self.assertEqual((g["total"], g["old"]), (total, old), name)
+            g, = start.parse_nvidia(f"NVIDIA {name}, {total}, {total - 500}, {cap}\n", "CUDA Version: 13.0"); self.assertEqual((g["total"], g["old"]), (total, old), name)
             hw = computer([g]); self.assertEqual((hw["vendor"], hw["gpu"]), ("nvidia", total - 800), name); self.assertTrue(start.choose_models(MODELS, hw, 4, 500 * GB)[1], name)
 
     def test_shared_memory_chips(self):
@@ -86,6 +90,9 @@ class Choosing(unittest.TestCase):
 
     def test_two_versions_of_the_best(self): self.assertEqual([n for n, _ in self.names(computer([card(24576)]))][:2], ["big-q4_k_m", "big-q2_k"])
     def test_layers_move_to_ram(self): self.assertGreater(dict(self.names(computer([card(12288)])))["big-q2_k"], 0)
+    def test_layers_stay_when_moving_them_is_useless(self):
+        m, f = MODELS[0]; m = dict(m, keep_on_gpu=True); hw = computer([card(12288)]); self.assertEqual(start.options(m, f, hw, 32768), [("Q1", 0)])
+        self.assertIsNone(start.next_step(dict(start.entry(m, f, "Q1", 0, 32768, hw["gpu"]), retries=0, smaller=0), f, hw, 32768))
     def test_disk_limit(self): self.assertLessEqual(start.download_size(start.choose_models(MODELS, computer([card(24576)]), 4, 10 * GB)[1]), 10 * GB)
     def test_count(self): self.assertEqual(len(self.names(computer([card(24576)]), 1)), 1)
     def test_cpu(self):
@@ -142,6 +149,13 @@ class Files(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "unsafe"): start.unpack(a, out)
         self.assertFalse(os.path.exists(os.path.join(self.dir, "evil")))
 
+class Problems(unittest.TestCase):
+    def test_memory_errors_are_recognised(self):
+        d = tempfile.mkdtemp(prefix="kit-test-"); self.addCleanup(shutil.rmtree, d, True); p = os.path.join(d, "x.log")
+        for text, memory in (("ggml-cuda.cu:117: CUDA error\n0.01 E CUDA error: the resource allocation failed\n", True), ("E CUDA error: out of memory", True), ("error: unknown model architecture: 'x'", False)):
+            with open(p, "w") as f: f.write(text)
+            with mock.patch.object(start.bench, "LOG", p): self.assertEqual(bool(re.search(start.MEMORY_ERROR, "did not start: " + start.bench.log_error(), re.I)), memory, text)
+
 class WholeRun(unittest.TestCase):
     """Goes from detection to the recommendation with a fake server. The first model can't start, so a reserve has to step in."""
     def test_whole_run(self):
@@ -162,6 +176,18 @@ class WholeRun(unittest.TestCase):
         with open(os.path.join(b, "config.json")) as f: c = json.load(f)
         self.assertEqual(list(c["models"]), ["one-q4_k_m", "two-q4_k_m"]); self.assertIn("invalid argument", first); self.assertIn("Best model here: ", first); self.assertIn("--port 8080", first)
         self.assertIn("Continuing with the models chosen earlier", out.getvalue()[len(first):]); self.assertTrue(os.path.exists(os.path.join(b, "results", "REPORT.md")))
+
+    def test_busy_card(self):
+        """A card filled by another program must not turn into a CPU plan, and nothing may be downloaded."""
+        hw = lambda: dict(os="linux", arch="x64", threads=16, ram=32000, ram_free=26000, gpus=[card(12288, 11562)], notes=[]); out = io.StringIO(); out.reconfigure = lambda **k: None
+        never = mock.Mock(side_effect=AssertionError("must not download")); empty = tempfile.mkdtemp(prefix="kit-test-"); self.addCleanup(shutil.rmtree, empty, True); files = {m["name"]: f for m, f in MODELS}
+        shutil.copy(os.path.join(ROOT, "bench", "config.example.json"), empty)
+        with mock.patch.object(shutil, "disk_usage", lambda p: mock.Mock(free=500 * GB)), mock.patch.multiple(start, BENCH=empty, detect=hw, catalog=lambda: [m for m, _ in MODELS], model_files=lambda m: files[m["name"]],
+                                 gpu_programs=lambda: ["llama-server (11554 MiB)"], download=never, get_engine=never), contextlib.redirect_stdout(out):
+            self.assertEqual(start.main(["--plan"]), 0)
+            with self.assertRaisesRegex(SystemExit, "Close them"): start.main(["--yes"])
+        t = out.getvalue(); self.assertIn("0.7 GB free", t); self.assertIn("llama-server (11554 MiB)", t); self.assertIn("run on the graphics card", t); self.assertNotIn("run on the CPU", t)
+        self.assertEqual(start.busy_cards(dict(gpus=[card(12288, 900), card(0, 0, "intel", True)])), [])
 
     def test_nothing_happens_without_consent(self):
         with mock.patch.object(sys, "stdin", io.StringIO("")), contextlib.redirect_stdout(io.StringIO()): self.assertFalse(start.ask("?", False)); self.assertTrue(start.ask("?", True))

@@ -15,7 +15,7 @@ import bench, tasks_tools
 MIB = 2**20
 HF = "https://huggingface.co"; RELEASES = "https://api.github.com/repos/ggml-org/llama.cpp/releases"
 CONTEXTS = [131072, 65536, 32768, 16384, 8192]
-OVERHEAD = 250                                  # MiB a GPU backend uses for itself
+OVERHEAD = 550                                  # MiB a GPU backend uses for itself. Measured with CUDA on an RTX 3060: 450 to 775
 MEMORY_ERROR = r"out of memory|unable to allocate|failed to allocate|alloc|doesn't fit|server crashed|not ready in time"
 
 # ---------- hardware ----------
@@ -41,7 +41,7 @@ def memory():
     return m.get("MemTotal", 0), m.get("MemAvailable", 0)
 
 def parse_nvidia(text, banner, ram=0, ram_free=0):
-    """Cards from nvidia-smi's CSV output (name, total, used, compute capability) and its normal output."""
+    """Cards from nvidia-smi's CSV output (name, total, free, compute capability) and its normal output. Total minus used would be too high: the card keeps some for itself."""
     v = re.search(r"CUDA(?: \w+)? Version:\s*(\d+)\.(\d+)", banner); out = []
     for line in text.splitlines():
         p = [x.strip() for x in line.split(",")]
@@ -49,7 +49,7 @@ def parse_nvidia(text, banner, ram=0, ram_free=0):
         if not p[1].isdigit():   # chips such as DGX Spark and Jetson report no memory of their own, because they share the computer's
             if "N/A" not in p[1] and "Not Supported" not in p[1]: continue
             out.append(dict(vendor="nvidia", name=p[0], total=ram, free=ram_free, shared=True, unified=True, cuda=(int(v[1]), int(v[2])) if v else None, old=False)); continue
-        out.append(dict(vendor="nvidia", name=p[0], total=int(p[1]), free=int(p[1]) - int(p[2]) if p[2].isdigit() else int(p[1]), shared=False,
+        out.append(dict(vendor="nvidia", name=p[0], total=int(p[1]), free=int(p[2]) if p[2].isdigit() else int(p[1]), shared=False,
                         cuda=(int(v[1]), int(v[2])) if v else None, old=p[3].replace(".", "", 1).isdigit() and float(p[3]) < 7.5))
     return out
 
@@ -91,11 +91,20 @@ def detect():
             hw["gpus"] = [dict(vendor="apple", name=run("sysctl", "-n", "machdep.cpu.brand_string").strip(), total=total, free=min(limit, free), shared=True, unified=True)]
         return hw
     if shutil.which("nvidia-smi"):
-        hw["gpus"] = parse_nvidia(run("nvidia-smi", "--query-gpu=name,memory.total,memory.used,compute_cap", "--format=csv,noheader,nounits"), run("nvidia-smi"), total, free)
+        hw["gpus"] = parse_nvidia(run("nvidia-smi", "--query-gpu=name,memory.total,memory.free,compute_cap", "--format=csv,noheader,nounits"), run("nvidia-smi"), total, free)
     others = windows_gpus() if hw["os"] == "win" else linux_gpus(ram_free=free)
     if any(g["vendor"] == "nvidia" for g in others) and not hw["gpus"]:
         hw["notes"].append("There is an NVIDIA card, but its driver isn't working (nvidia-smi gave no answer). Install the driver to use it.")
     hw["gpus"] += [g for g in others if g["vendor"] != "nvidia"]; return hw
+
+def busy_cards(hw):
+    """Graphics cards whose memory is mostly taken by other programs. Choosing models around that would give a poor plan."""
+    return [g for g in hw["gpus"] if not g["shared"] and g["total"] >= 3000 and g["free"] < g["total"] * .6]
+
+def gpu_programs():
+    """Programs using NVIDIA memory, largest first, such as "llama-server (11554 MiB)"."""
+    rows = [[x.strip() for x in l.rsplit(",", 1)] for l in run("nvidia-smi", "--query-compute-apps=process_name,used_gpu_memory", "--format=csv,noheader,nounits").splitlines() if "," in l] if shutil.which("nvidia-smi") else []
+    return [n.replace("\\", "/").split("/")[-1] + f" ({m} MiB)" for n, m in sorted((r for r in rows if r[1].isdigit()), key=lambda r: -int(r[1]))]
 
 def choose_device(hw, gpu_gb=None):
     """Adds what the models will run on: vendor, usable GPU memory ("gpu", 0 for CPU only) and usable RAM ("cpu")."""
@@ -140,6 +149,10 @@ def need(m, files, ctx, moved=0, gpu=True):
     experts = weights * m.get("expert_share", 0) * moved / m.get("moe_layers", 1)
     return round(weights * (1 - m["off_gpu"] * gpu) - experts + m["fixed_mib"] + m["mib_per_1k"] * ctx / 1024 + OVERHEAD * gpu), round(experts)
 
+def movable(m):
+    """How many layers' experts can be moved to RAM to save GPU memory."""
+    return 0 if m.get("keep_on_gpu") else m.get("moe_layers", 0)
+
 def options(m, files, hw, ctx):
     """Ways to run one model here, best first, as (quant, layers moved to RAM)."""
     if ctx > m["max_context"]: return []
@@ -148,10 +161,10 @@ def options(m, files, hw, ctx):
         return [(q, 0) for q in qs if need(m, files[q], ctx, gpu=False)[0] <= hw["cpu"] and (m.get("moe_layers") or need(m, files[q], 0, gpu=False)[0] < 8000)]
     light, heavy = [], []
     for q in files:
-        for n in range(m.get("moe_layers", 0) + 1):
+        for n in range(movable(m) + 1):
             g, r = need(m, files[q], ctx, n)
             if g <= hw["gpu"]:
-                if r <= max(0, hw["cpu"] - 2048): (light if n <= m.get("moe_layers", 0) / 4 else heavy).append((q, n))
+                if r <= max(0, hw["cpu"] - 2048): (light if n <= movable(m) / 4 else heavy).append((q, n))
                 break
     return light + sorted(heavy, key=lambda o: o[1])   # moving a few layers costs little speed, moving many costs more
 
@@ -350,8 +363,8 @@ def try_model(name, ctx, gpu=True):
 
 def next_step(e, files, hw, ctx):
     """What to try after a memory problem: a few more layers in RAM, else a smaller version."""
-    m = e["model"]; n = e["moved"] + max(2, m.get("moe_layers", 0) // 8)
-    if hw["gpu"] and hw["cpu"] and n <= m.get("moe_layers", 0) and e["retries"] < 2 and need(m, e["files"], ctx, n)[1] <= hw["cpu"] - 2048:
+    m = e["model"]; n = e["moved"] + max(2, movable(m) // 8)
+    if hw["gpu"] and hw["cpu"] and n <= movable(m) and e["retries"] < 2 and need(m, e["files"], ctx, n)[1] <= hw["cpu"] - 2048:
         return dict(entry(m, files, e["quant"], n, ctx, hw["gpu"]), retries=e["retries"] + 1, smaller=e["smaller"])
     qs = list(files); smaller = qs[qs.index(e["quant"]) + 1:]
     if not smaller or e["smaller"] >= 2: return None
@@ -435,7 +448,7 @@ def show_result(c, config):
 def show_hardware(hw):
     print(f"This computer: {platform.system()} {hw['arch']}, {hw['threads']} CPU threads, {hw['ram'] / 1024:.1f} GB RAM ({hw['ram_free'] / 1024:.1f} GB free)")
     for g in hw["gpus"]:
-        size = "shares the computer's memory" if g["shared"] else f"{g['total'] / 1024:.1f} GB, {g['free'] / 1024:.1f} GB free"; print(f"Graphics: {g['name']} ({size})")
+        size = "shares the computer's memory" if g["shared"] else f"{g['total'] / 1024:.1f} GB, {(g['total'] - g['in_use'] if 'in_use' in g else g['free']) / 1024:.1f} GB free"; print(f"Graphics: {g['name']} ({size})")
     for n in hw["notes"]: print("Note:", n)
     if hw["gpu"]: print(f"Models will run on the graphics card, using up to {hw['gpu'] / 1024:.1f} GB of its memory.")
     else: print(f"Models will run on the CPU, using up to {hw['cpu'] / 1024:.1f} GB of RAM. This is much slower than a graphics card." + (" If you have a suitable card, give its memory with --gpu-memory." if hw["gpus"] else ""))
@@ -470,7 +483,14 @@ def main(argv=None):
     if c and c.get("made_by") == "start.py" and c.get("models") and not (a.new or a.plan):
         print("Continuing with the models chosen earlier:", ", ".join(c["models"]), "(use --new to choose again)")
     else:
-        hw = choose_device(detect(), a.gpu_memory); show_hardware(hw); print("\nLooking up models...", flush=True); models = []; files = {}; problem = None
+        hw = detect(); busy = busy_cards(hw) if a.gpu_memory is None else []
+        for g in busy: g["in_use"] = g["total"] - g["free"]; g["free"] = g["total"] - min(512, g["total"] // 16)   # plan for an empty card
+        show_hardware(choose_device(hw, a.gpu_memory))
+        if busy:
+            using = gpu_programs(); print(f"\nOther programs are using {sum(g['in_use'] for g in busy) / 1024:.1f} GB of the graphics card's memory" + (f": {', '.join(using[:4])}" if using else "") + ".")
+            if not a.plan: sys.exit("Close them and run this again, or set how much memory to use with --gpu-memory.")
+            print("This plan is for when they are closed.")
+        print("\nLooking up models...", flush=True); models = []; files = {}; problem = None
         for m in catalog():
             try: f = model_files(m)
             except (OSError, ValueError) as e: problem = e; print(f"   {m['name']} left out: {e}"); continue

@@ -97,7 +97,7 @@ If it's interrupted, run the same command again and it carries on where it stopp
 | Windows | Passes its automatic tests with a fake model, but not yet tried with a real one. See below. |
 | AMD, Intel, Apple Silicon | Should work with the right llama.cpp build, but not yet tried with a real model |
 
-`start.py` is newer. Its detection and model choice are tested with simulated cards from 4 to 96 GB, but it hasn't yet been tried on a computer with a real graphics card.
+`start.py` is newer. It has picked, downloaded and tried real models on Linux with an RTX 3060, and on Linux without a graphics card. Its detection and model choice are also tested with simulated cards from 4 to 96 GB. It hasn't yet been tried with a real AMD or Intel card, or with real models on Windows or a Mac.
 
 GPU memory is read automatically on NVIDIA, on AMD under Linux, and on most cards under Windows. Elsewhere, use your system's own tool. Reports from other hardware are welcome as issues.
 

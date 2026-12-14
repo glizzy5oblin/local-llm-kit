@@ -121,7 +121,7 @@ def start(model, name, lanes, ctx, ub=256, extra=()):
 
 def log_error():
     with open(LOG, errors="replace") as f: T = f.read().splitlines()
-    for pat in (r"out of memory|unable to allocate|failed to allocate", r"no such file|invalid argument|unknown argument|failed to open", r"failed to|error"):
+    for pat in (r"out of memory|unable to allocate|failed to allocate|resource allocation failed", r"no such file|invalid argument|unknown argument|failed to open", r"failed to|error"):
         L = [x.strip() for x in T if re.search(pat, x, re.I)]
         if L: return L[0][:200]
     return "see " + os.path.basename(LOG)
