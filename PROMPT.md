@@ -33,7 +33,7 @@ If there are both integrated and dedicated graphics, suggest running the monitor
 
 ## Step 2: Choose the engine
 
-Default to llama.cpp, using an official prebuilt release where one exists:
+Default to llama.cpp, using an official prebuilt release where one exists. If the latest release has no programs attached, its `nightly-tag.txt` names the build that does.
 
 | Hardware | Backend to try |
 | --- | --- |
