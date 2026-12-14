@@ -14,6 +14,7 @@ import bench, tasks_tools
 
 MIB = 2**20
 HF = "https://huggingface.co"; RELEASES = "https://api.github.com/repos/ggml-org/llama.cpp/releases"
+MIN_BUILD = 13171                               # older llama.cpp builds write about half as fast in long Qwen4 chats on NVIDIA cards
 CONTEXTS = [131072, 65536, 32768, 16384, 8192]
 OVERHEAD = 550                                  # MiB a GPU backend uses for itself. Measured with CUDA on an RTX 3060: 450 to 775
 MEMORY_ERROR = r"out of memory|unable to allocate|failed to allocate|alloc|doesn't fit|server crashed|not ready in time"
@@ -255,11 +256,12 @@ def unpack(archive, folder):
 
 # ---------- llama.cpp ----------
 def release():
-    """The newest stable llama.cpp release that has programs attached: (tag, {file name: asset})."""
+    """The newest stable llama.cpp release that has programs attached, or MIN_BUILD if that is newer: (tag, {file name: asset})."""
     r = fetch(RELEASES + "/latest"); note = next((a for a in r["assets"] if a["name"] == "nightly-tag.txt"), None)
     if note:   # stable releases only name the build that holds their files
         with urllib.request.urlopen(note["browser_download_url"], timeout=60) as f: tag = f.read(100).decode().strip()
         if not re.fullmatch(r"b\d+", tag): raise RuntimeError(f"unexpected llama.cpp build name: {tag!r}")
+        if int(tag[1:]) < MIN_BUILD: tag = f"b{MIN_BUILD}"
         r = fetch(f"{RELEASES}/tags/{tag}")
     return r["tag_name"], {a["name"]: a for a in r["assets"]}
 
@@ -308,6 +310,13 @@ def engine_problem(server, libs, gpu):
     if gpu and (not devices or "(none)" in devices): return "it doesn't see the graphics card"
     for l in devices.splitlines() if gpu else []: print("   found", l.strip())
     return None
+
+def old_build(server):
+    """The build number of a llama-server that is older than MIN_BUILD, else None."""
+    try: p = subprocess.run([server, "--version"], capture_output=True, text=True, errors="replace", timeout=60)
+    except (OSError, subprocess.TimeoutExpired): return None
+    n = re.search(r"\bbuild:? (\d+)|^version: (\d+) \(", p.stdout + p.stderr, re.M); n = int(n[1] or n[2]) if n else None
+    return n if n and 1000 < n < MIN_BUILD else None   # builds from source can report 0 or 1
 
 def get_engine(hw, folder, skip=0):
     """Installs the first build that works. Returns (server, library path, position in the list), or None."""
@@ -505,7 +514,9 @@ def main(argv=None):
         if a.plan: return 0
         if not ask("\nDownload these and start?", a.yes): return 1
         os.makedirs(folder, exist_ok=True)
-        if a.server: engine = [a.server, "", None]
+        if a.server:
+            engine = [a.server, "", None]; n = old_build(a.server)
+            if n: print(f"Note: this llama-server is build b{n}. Builds before b{MIN_BUILD} can be much slower in long chats.")
         else:
             found = get_engine(hw, folder)
             if not found: sys.exit("No llama.cpp build works here. Install or build llama-server yourself, then use --server PATH.")

@@ -95,7 +95,7 @@ Each test ran once, and results vary between runs. One quality answer was re-mar
 
 To choose the models yourself instead of using `start.py`, you need:
 
-- [llama.cpp](https://github.com/ggml-org/llama.cpp) and one or more models in GGUF format
+- [llama.cpp](https://github.com/ggml-org/llama.cpp) build `b13171` or newer, and one or more models in GGUF format
 - For the coding tasks: `bwrap` (bubblewrap) on Linux, or Docker or Podman. Without one, those 10 tasks are skipped.
 
 Copy `bench/config.example.json` to `bench/config.json` and fill in the paths to llama-server and your models. Then, from the `bench` folder:

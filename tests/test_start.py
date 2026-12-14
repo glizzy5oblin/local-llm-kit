@@ -80,6 +80,18 @@ class Engines(unittest.TestCase):
         self.assertEqual(self.first(computer([card(32000, 9000, "apple", True, unified=True)], os="macos", arch="arm64"))[0], "Metal")
         self.assertEqual(start.engine_choices(NAMES, computer([card(16000, vendor="amd")]))[-1][0], "Vulkan")
 
+    def test_build(self):
+        """Stable releases only point to a build. One that is too old is replaced, a newer one is used."""
+        for pointer, want in (("b12977", f"b{start.MIN_BUILD}"), ("b99999", "b99999")):
+            asked = []
+            def fetch(url): asked.append(url); return {"tag_name": url.split("/")[-1], "assets": [{"name": "nightly-tag.txt", "browser_download_url": "x"}]}
+            with mock.patch.object(start, "fetch", fetch), mock.patch.object(start.urllib.request, "urlopen", lambda *a, **k: io.BytesIO(pointer.encode() + b"\n")): self.assertEqual(start.release()[0], want)
+            self.assertTrue(asked[-1].endswith("/tags/" + want))
+
+    def test_old_build_is_noticed(self):
+        for text, want in (("version: 1.1.1-dev (build 12977, commit 1579b0254)", 12977), ("version: 1.1.1-dev (build 13171, commit 88405c1af)", None), ("version: 8123 (abcdef1)", 8123), ("version: 1 (abcdef1)", None), ("", None)):
+            with mock.patch.object(start.subprocess, "run", return_value=mock.Mock(stdout="", stderr=text)): self.assertEqual(start.old_build("x"), want, text)
+
 class Choosing(unittest.TestCase):
     def names(self, hw, count=4, disk=500 * GB): return [(e["name"], e["moved"]) for e in start.choose_models(MODELS, hw, count, disk)[1]]
     def test_everything_fits_its_memory(self):
