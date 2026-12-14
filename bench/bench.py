@@ -14,7 +14,7 @@ import argparse, atexit, glob, json, os, platform, random, re, shutil, signal, s
 import agent, quality, sandbox
 
 HERE = os.path.dirname(os.path.abspath(__file__)); OUT = os.path.join(HERE, "results")
-CFG = {}; SRV = None; LOG = ""
+CFG = {}; SRV = None; LOG = ""; ARGV = []
 
 # ---------- server and measurements ----------
 def server():
@@ -39,8 +39,25 @@ def count_tokens(text):
 def chat(messages, **k):
     with http("/v1/chat/completions", dict(model="local", messages=messages, **k)) as r: return json.load(r)
 
+WIN_MEMORY = """$ErrorActionPreference='SilentlyContinue'; $c='Win32_PerfFormattedData_GPUPerformanceCounters_'
+$p=@(Get-CimInstance ($c+'GPUProcessMemory') | Where-Object { $_.Name -like 'pid_@PID_*' }); $a=@(Get-CimInstance ($c+'GPUAdapterMemory'))
+function Total($x,$n) { if ($x.Count) { [math]::Floor(($x | Measure-Object $n -Sum).Sum / 1MB) } else { $null } }
+ConvertTo-Json -Compress @{ ram=[math]::Floor((Get-Process -Id @PID).WorkingSet64 / 1MB); own=(Total $p 'DedicatedUsage'); shared=(Total $p 'SharedUsage'); card=(Total $a 'DedicatedUsage') }"""
+def win_memory(pid):
+    """Windows' own counters, in MiB: the process's RAM, its dedicated and shared GPU memory, and all dedicated GPU memory in use."""
+    try:
+        o = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", WIN_MEMORY.replace("@PID", str(pid))], capture_output=True, text=True, timeout=60).stdout
+        return {k: None if v is None else int(v) for k, v in json.loads(o).items()}
+    except (OSError, ValueError, subprocess.TimeoutExpired): return {}
+
+def spill_note(own, shared, args):
+    """Windows can quietly move GPU memory that doesn't fit into normal RAM, which is very slow. Integrated graphics always use shared memory, so they are left out."""
+    if not shared or not own or shared < 512 or own < 2048: return None
+    moved = any(a in ("--n-cpu-moe", "-ncmoe", "--cpu-moe", "-cmoe", "--override-tensor", "-ot") for a in args)
+    return f"{shared} MiB of GPU memory is in normal RAM" + (", which may just be the layers moved there on purpose" if moved else ": this setup probably doesn't fit the card, so its speeds can't be trusted")
+
 def gpu_mib():
-    """Dedicated GPU memory in use, all cards together, or None if it can't be read (Apple, Intel, CPU)."""
+    """Dedicated GPU memory in use, all cards together, or None if it can't be read (Apple, CPU, Intel on Linux)."""
     if shutil.which("nvidia-smi"):
         o = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"], capture_output=True, text=True).stdout
         v = [int(x) for x in o.split() if x.isdigit()]
@@ -52,21 +69,25 @@ def gpu_mib():
 
 def ram_mib():
     """Memory the server process holds. On Apple Silicon this may leave out part of what the GPU uses."""
-    if not SRV or os.name == "nt": return None
+    if not SRV: return None
     o = subprocess.run(["ps", "-o", "rss=", "-p", str(SRV.pid)], capture_output=True, text=True).stdout.strip()
     return int(o) // 1024 if o.isdigit() else None
 
 class Peak:
     """Highest memory use while a test runs."""
     def __enter__(s):
-        s.gpu = s.ram = None; s.done = threading.Event(); s.t = threading.Thread(target=s._loop, daemon=True); s.t.start(); return s
+        s.gpu = s.ram = s.own = s.shared = None; s.done = threading.Event(); s.t = threading.Thread(target=s._loop, daemon=True); s.t.start(); return s
     def _loop(s):
         while True:
-            g, r = gpu_mib(), ram_mib()
-            if g is not None: s.gpu = max(s.gpu or 0, g)
-            if r is not None: s.ram = max(s.ram or 0, r)
+            if os.name == "nt" and SRV:
+                w = win_memory(SRV.pid); g = gpu_mib(); new = dict(gpu=w.get("card") if g is None else g, ram=w.get("ram"), own=w.get("own"), shared=w.get("shared"))
+            else: new = dict(gpu=gpu_mib(), ram=ram_mib())
+            for k, v in new.items():
+                if v is not None: setattr(s, k, max(getattr(s, k) or 0, v))
             if s.done.wait(1): return
     def __exit__(s, *a): s.done.set(); s.t.join()
+    def note(s):
+        n = spill_note(s.own, s.shared, ARGV); return {"note": n} if n else {}
 
 def stop():
     global SRV
@@ -75,19 +96,22 @@ def stop():
         try: SRV.wait(30)
         except subprocess.TimeoutExpired: SRV.kill(); SRV.wait()
         SRV = None; time.sleep(3)
-atexit.register(stop); signal.signal(signal.SIGTERM, lambda *a: sys.exit(1))   # never leave the server running
+atexit.register(stop)
+for s in ("SIGTERM", "SIGBREAK"):   # SIGBREAK: the window was closed on Windows. Never leave the server running.
+    if hasattr(signal, s): signal.signal(getattr(signal, s), lambda *a: sys.exit(1))
 
 def start(model, name, lanes, ctx, ub=256, extra=()):
     """Starts the server. Returns an error message, or None when it is ready."""
-    global SRV, LOG
+    global SRV, LOG, ARGV
     if healthy(): sys.exit(f"Something is already answering on port {CFG['port']}. Stop it, or change the port in the config.")
     m = CFG["models"][model]; env = dict(os.environ)
     if CFG.get("library_path"):
-        k = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
+        k = {"darwin": "DYLD_LIBRARY_PATH", "win32": "PATH"}.get(sys.platform, "LD_LIBRARY_PATH")
         env[k] = os.pathsep.join(filter(None, [os.path.expanduser(CFG["library_path"]), env.get(k)]))
     LOG = os.path.join(OUT, "logs", f"{model}-{name}.log")
     cmd = [*server(), "-m", os.path.expanduser(m["path"]), "--alias", "local", *CFG["common_args"], "-ub", str(ub),
            *m.get("args", []), *extra, "-np", str(lanes), "-c", str(ctx), "--host", "127.0.0.1", "--port", str(CFG["port"])]
+    ARGV = cmd
     with open(LOG, "w") as f: SRV = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, env=env)
     for _ in range(CFG["start_timeout"]):
         if SRV.poll() is not None: SRV = None; return "did not start: " + log_error()
@@ -163,7 +187,7 @@ def test_long(m):
         else:
             wait = r["first"] - r["t0"]
             save(m, "long", ctx, tokens=r["read"], wait_s=round(wait, 1), read_tps=round(r["read"] / wait), write_tps=round(r["write_tps"], 1),
-                 codes=sum(v in r["text"].replace(",", "") for v in codes.values()), gpu_mib=p.gpu, ram_mib=p.ram)
+                 codes=sum(v in r["text"].replace(",", "") for v in codes.values()), gpu_mib=p.gpu, ram_mib=p.ram, **p.note())
         stop()
 
 TOPICS = ["a token-bucket rate limiter in Python", "a thread-safe LRU cache in Rust", "a B-tree insert in C++", "a Markdown table parser in TypeScript",
@@ -196,7 +220,7 @@ def test_lanes(m):
             with Peak() as p:
                 try: r["short"] = burst(n, min(300, each // 4), min(256, each // 4)); r["full"] = burst(n, each * .9 - 250, min(128, each // 16))
                 except Exception as e: err = failure(e)
-            r["gpu_mib"] = p.gpu
+            r["gpu_mib"] = p.gpu; r.update(p.note())
         save(m, "lanes", s, **r, **({"error": err} if err else {})); stop()
 
 def test_agent(m):
@@ -211,7 +235,7 @@ def test_agent(m):
     else:
         with open(os.path.join(OUT, "answers", f"agent-{m}.json"), "w", encoding="utf-8") as h: json.dump(dict(fix=f, read=r), h, indent=1)
         save(m, "agent", s, bug_fixed=f["ok"], fix_s=f["sec"], right=r["right"], files=r["count"], read_s=r["sec"], steps=r["steps"],
-             peak_tokens=r["peak_tokens"], ended=r["end"], gpu_mib=p.gpu)
+             peak_tokens=r["peak_tokens"], ended=r["end"], gpu_mib=p.gpu, **p.note())
     stop()
 
 def test_quality(m):
@@ -244,7 +268,7 @@ def test_tune(m):
                         w[name] = round(x["predicted_per_second"], 1); read = read or round(x["prompt_per_second"])   # later jobs reuse the notes
                 except Exception as e: err = failure(e)
         if err: save(m, "tune", s, error=err)
-        else: save(m, "tune", s, write_tps=round(statistics.mean(w.values()), 1), **w, read_tps=read, gpu_mib=p.gpu, ram_mib=p.ram)
+        else: save(m, "tune", s, write_tps=round(statistics.mean(w.values()), 1), **w, read_tps=read, gpu_mib=p.gpu, ram_mib=p.ram, **p.note())
         stop()
 
 # ---------- report ----------
@@ -261,18 +285,18 @@ def report():
     if not ms: sys.exit("No results yet.")
     L += [f"Machine: {platform.platform()}, {os.cpu_count()} CPU threads. Speeds are in tokens per second, memory in MiB.", "", "## Summary", ""]; rows = []
     for m in ms:
-        good = [r for r in g(m, "long").values() if not r.get("error") and r["codes"] == 3]; b = max(good, key=lambda r: r["setup"], default={})
+        good = [r for r in g(m, "long").values() if not r.get("error") and r["codes"] == 3 and "can't be trusted" not in r.get("note", "")]; b = max(good, key=lambda r: r["setup"], default={})
         a = next(iter(reversed(list(g(m, "agent").values()))), {}); q = [r for r in g(m, "quality").values() if r.get("score")]
         sc = [s for r in q for s in r["score"].values()]; f = [x for x in shards(CFG["models"][m]["path"]) if os.path.exists(x)]
         rows.append([m, f"{sum(map(os.path.getsize, f)) / 1e9:.1f} GB" if f else None, b.get("setup"), b.get("write_tps"), b.get("read_tps"), b.get("gpu_mib"), b.get("ram_mib"),
                      "failed" if a.get("error") else f"{a['right']} of {a['files']} in {a['read_s']} s" if a else None,
                      f"{sum(x[0] for x in sc)}/{sum(x[1] for x in sc)}" + ("" if len(q) == 2 else " (incomplete)") if sc else None])
     L += table(["Model", "Download", "Longest chat that passed", "Writing", "Reading", "GPU memory", "RAM", "Agent job", "Quality"], rows)
-    L += ["A chat length passes when the model finds all three hidden codes. Writing, reading and memory are at that length.", "", "## One long chat", ""]
+    L += ["A chat length passes when the model finds all three hidden codes. Setups that seem to spill out of GPU memory are left out. Writing, reading and memory are at that length.", "", "## One long chat", ""]
     L += table(["Model", "Context", "Wait (s)", "Reading", "Writing", "Codes", "GPU memory", "Problem"],
-               [[m, r["setup"], r.get("wait_s"), r.get("read_tps"), r.get("write_tps"), r.get("codes"), r.get("gpu_mib"), r.get("error")] for m in ms for r in g(m, "long").values()])
+               [[m, r["setup"], r.get("wait_s"), r.get("read_tps"), r.get("write_tps"), r.get("codes"), r.get("gpu_mib"), r.get("error") or r.get("note")] for m in ms for r in g(m, "long").values()])
     L += ["## Agent jobs", ""] + table(["Model", "Bug fixed", "Files right", "Time (s)", "Largest chat", "Ended", "Problem"],
-               [[m, r.get("bug_fixed"), r.get("right"), r.get("read_s"), r.get("peak_tokens"), r.get("ended"), r.get("error")] for m in ms for r in g(m, "agent").values()])
+               [[m, r.get("bug_fixed"), r.get("right"), r.get("read_s"), r.get("peak_tokens"), r.get("ended"), r.get("error") or r.get("note")] for m in ms for r in g(m, "agent").values()])
     L += ["## Quality", ""]; rows = []
     for m in ms:
         s = {}
@@ -282,9 +306,9 @@ def report():
     L += table(["Model", "Coding", "Tools", "Reasoning", "Instructions", "Long document", "Answers cut off"], rows)
     L += ["## Several chats at once", ""] + table(["Model", "Lanes x context", "Short: all", "Short: each", "Full: all", "Full: each", "Full: longest wait (s)", "GPU memory", "Problem"],
                [[m, r["setup"], *(r.get(a, {}).get(b) for a, b in (("short", "all_tps"), ("short", "each_tps"), ("full", "all_tps"), ("full", "each_tps"), ("full", "longest_wait_s"))),
-                 r.get("gpu_mib"), r.get("error")] for m in ms for r in g(m, "lanes").values()])
+                 r.get("gpu_mib"), r.get("error") or r.get("note")] for m in ms for r in g(m, "lanes").values()])
     L += ["## Tuning", ""] + table(["Model", "Settings added", "Writing, average", *(j.capitalize() for j in JOBS), "Reading", "GPU memory", "RAM", "Problem"],
-               [[m, r["setup"], r.get("write_tps"), *(r.get(j) for j in JOBS), r.get("read_tps"), r.get("gpu_mib"), r.get("ram_mib"), r.get("error")] for m in ms for r in g(m, "tune").values()])
+               [[m, r["setup"], r.get("write_tps"), *(r.get(j) for j in JOBS), r.get("read_tps"), r.get("gpu_mib"), r.get("ram_mib"), r.get("error") or r.get("note")] for m in ms for r in g(m, "tune").values()])
     p = os.path.join(OUT, "REPORT.md")
     with open(p, "w", encoding="utf-8") as f: f.write("\n".join(L))
     print("Wrote", p)
@@ -298,6 +322,9 @@ def check():
         f = shards(c["path"]); n = re.search(r"-of-(\d{5})\.", f[0]); want = int(n[1]) if n else 1
         say(len(f) == want and all(map(os.path.isfile, f)), f"model {m}: {sum(map(os.path.isfile, f))} of {want} file(s)")
     g = gpu_mib(); print("ok     " if g is not None else "note   ", f"GPU memory in use: {g} MiB" if g is not None else "GPU memory can't be read here; watch it with your system's own tool")
+    if os.name == "nt":
+        if g is None: g = win_memory(os.getpid()).get("card"); print("note    Windows reports", g, "MiB of dedicated GPU memory in use")
+        if shutil.which("nvidia-smi"): print("note    in NVIDIA Control Panel, set 'CUDA - Sysmem Fallback Policy' to 'Prefer No Sysmem Fallback' (see README)")
     if sandbox.tool():
         f = quality.selftest(); say(not f, f"sandbox for coding tasks: {sandbox.tool()}" + (f", reference solutions failing: {f}" if f else ""))
     else: print("note    no working sandbox (bwrap, docker or podman): the 10 coding tasks will be skipped")
@@ -309,6 +336,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["check", "all", *TESTS, "report"]); ap.add_argument("--config", default=os.path.join(HERE, "config.json"))
     ap.add_argument("--models"); ap.add_argument("--redo", action="store_true"); ARGS = ap.parse_args()
+    sys.stdout.reconfigure(errors="replace")   # some Windows consoles can't print every character
     if not os.path.exists(ARGS.config): sys.exit(f"{ARGS.config} not found. Copy config.example.json to config.json and edit it.")
     with open(ARGS.config, encoding="utf-8") as f: CFG.update(json.load(f))
     for d in ("logs", "answers"): os.makedirs(os.path.join(OUT, d), exist_ok=True)

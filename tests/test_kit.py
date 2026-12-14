@@ -2,7 +2,7 @@
 import json, os, shutil, socket, subprocess, sys, tempfile, unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, os.path.join(ROOT, "bench"))
-import quality, sandbox
+import bench, quality, sandbox
 from tasks_text import rcheck
 
 class Kit(unittest.TestCase):
@@ -55,6 +55,19 @@ class Kit(unittest.TestCase):
     def test_report(self):
         with open(os.path.join(self.bench, "results", "REPORT.md"), encoding="utf-8") as f: t = f.read()
         for x in ("## Summary", "3 of 3 in", "| 8192 |", "invalid argument"): self.assertIn(x, t)
+
+    def test_memory_is_recorded(self):
+        self.assertGreater(self.results["good", "long", 8192]["ram_mib"], 0)
+
+    @unittest.skipUnless(os.name == "nt", "Windows only")
+    def test_windows_counters(self):
+        m = bench.win_memory(os.getpid()); print(m); self.assertGreater(m["ram"], 0); self.assertEqual(set(m), {"ram", "own", "shared", "card"})
+        o = subprocess.run(["powershell", "-NoProfile", "-Command", "foreach ($n in 'GPUProcessMemory','GPUAdapterMemory') { (Get-CimClass ('Win32_PerfFormattedData_GPUPerformanceCounters_'+$n)).CimClassProperties.Name }"],
+                           capture_output=True, text=True); print(o.stdout.split(), o.stderr[:300])
+
+    def test_spill_warning(self):
+        self.assertIn("doesn't fit", bench.spill_note(11000, 3000, [])); self.assertIn("on purpose", bench.spill_note(11000, 3000, ["--n-cpu-moe", "12"]))
+        for own, shared in ((11000, 200), (300, 9000), (None, None), (11000, None)): self.assertIsNone(bench.spill_note(own, shared, []))
 
     def test_answer_formats(self):
         for t in ("ANSWER: 250", "ANSWER: **250**", "ANSWER: 250 euros", r"so \boxed{250}"): self.assertTrue(rcheck(t, "250"), t)

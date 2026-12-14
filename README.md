@@ -76,9 +76,18 @@ If it's interrupted, run the same command again and it carries on where it stopp
 | --- | --- |
 | Linux with an NVIDIA card | The original tests were built and run here |
 | Linux, CPU only | This version's scripts were tried here with a very small model |
-| AMD, Intel, Apple Silicon, Windows | Should work with the right llama.cpp build, but not yet tried with a real model |
+| Windows | Passes its automatic tests with a fake model, but not yet tried with a real one. See below. |
+| AMD, Intel, Apple Silicon | Should work with the right llama.cpp build, but not yet tried with a real model |
 
-GPU memory is read automatically on NVIDIA, and on AMD under Linux. Elsewhere, use your system's own tool. Reports from other hardware are welcome as issues.
+GPU memory is read automatically on NVIDIA, on AMD under Linux, and on most cards under Windows. Elsewhere, use your system's own tool. Reports from other hardware are welcome as issues.
+
+### On Windows
+
+- **NVIDIA cards:** before testing, open NVIDIA Control Panel > Manage 3D settings and set **CUDA - Sysmem Fallback Policy** to **Prefer No Sysmem Fallback**. Otherwise, a model that's too big can spill into normal memory and run very slowly instead of failing. The tests warn you if they notice this.
+- **Coding tasks** need Docker Desktop, set to Linux containers. Without it, they are skipped.
+- **Commands:** use `python` or `py` if `python3` isn't found.
+- **Paths:** use forward slashes in `config.json`, such as `C:/Users/me/models/model.gguf`.
+- **Sleep:** turn it off while the tests run.
 
 ## Safety
 

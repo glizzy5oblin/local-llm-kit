@@ -45,6 +45,8 @@ Default to llama.cpp, using an official prebuilt release where one exists:
 
 If two backends could work, benchmark both briefly. Suggest a different engine only if it has a clear advantage here, and explain why.
 
+If this is Windows, read "Notes for Windows" below before going on.
+
 ## Step 3: Shortlist 4 to 8 models
 
 Work out the memory budget first:
@@ -150,6 +152,18 @@ compression:
 ```
 
 Merge these into the existing sections instead of adding duplicates. Finish with a multi-step job in the app that reads several files.
+
+## Notes for Windows
+
+- **Stop GPU memory from spilling.** When a model doesn't fit, NVIDIA drivers can quietly use normal RAM instead of failing, which makes it look like it fits but run very slowly. Before testing, ask me to open NVIDIA Control Panel > Manage 3D settings and set "CUDA - Sysmem Fallback Policy" to "Prefer No Sysmem Fallback", either for everything or just for `llama-server.exe`. I can set it back afterwards.
+- **Watch for warnings.** The tests check for spilling and add a warning to the report. Also be suspicious if speed drops sharply from one context size to the next. Don't choose a setup that spills.
+- **Allow for Windows itself.** The desktop and open apps use some GPU memory. Measure what is free with my usual apps open, and leave a larger safety margin than you would on Linux.
+- **llama.cpp:** use the official Windows zip for this hardware. For NVIDIA, unpack the matching `cudart` zip into the same folder as `llama-server.exe`.
+- **Config paths:** use forward slashes, such as `C:/Users/me/local-llm/models/model.gguf`. Use `python` or `py` if `python3` isn't found.
+- **Coding tasks** need Docker Desktop, running and set to Linux containers. Ask me before installing it. Without it, those 10 tasks are skipped for every model.
+- **Sleep:** ask me to turn off sleep while the tests run.
+- **Background service:** write the launcher in PowerShell and run it from a Task Scheduler task at logon, with restart on failure and no time limit. Check that stopping the task also stops `llama-server.exe`.
+- **WSL2 is a fallback, not the first choice.** If you use it, raise its memory limit if needed and keep the models on the Linux side, because reading them from the Windows drive is slow.
 
 ## Good to know
 
