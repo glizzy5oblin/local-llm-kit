@@ -19,6 +19,12 @@ Set up a local LLM server for use with an AI agent, choosing the engine, model a
 - Don't change a test partway through. If a setting has to change, change it for every model and rerun.
 - Report measured results, including failures. Keep a dated log of changes and how to undo them.
 
+## Shortcut: start.py
+
+`python3 start.py --plan` does steps 1 to 3 without downloading anything: it detects the hardware and proposes models with their download sizes. Show me its plan, and check it against steps 1 to 3. Its model list, `bench/models.json`, may be out of date, so suggest newer models if there are better ones.
+
+If I approve the plan, `python3 start.py --yes` does steps 2 to 5: it installs llama.cpp, downloads and tries the models, writes `bench/config.json` and runs the tests. Run it in the background. Then carry on from "When it finishes" in step 5. If it gets something wrong here, follow the steps by hand instead.
+
 ## Step 1: Inspect the hardware
 
 Find out:
@@ -33,7 +39,7 @@ If there are both integrated and dedicated graphics, suggest running the monitor
 
 ## Step 2: Choose the engine
 
-Default to llama.cpp, using an official prebuilt release where one exists:
+Default to llama.cpp, using an official prebuilt release where one exists. If the latest release has no programs attached, its `nightly-tag.txt` names the build that does.
 
 | Hardware | Backend to try |
 | --- | --- |

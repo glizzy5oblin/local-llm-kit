@@ -2,24 +2,43 @@
 
 Find the best local AI model for **your** computer by testing several on it, then tune the winner.
 
-Which model runs best depends on your graphics card, memory and settings together, so you can't look it up. This kit gives a coding agent the instructions and test scripts to work it out: it checks your hardware, shortlists models, runs the same tests on each one, tunes the best and sets it up as a local server for your AI tools.
+Which model runs best depends on your graphics card, memory and settings together, so you can't look it up. This kit works it out: it checks your hardware, picks models that should fit, tries them, runs the same tests on each one and recommends the best.
 
 ## Quick start
 
-You need a coding agent that can run terminal commands.
+You need Python 3.10 or newer, with no extra packages.
 
 ```
 git clone https://github.com/glizzy5oblin/local-llm-kit.git
 cd local-llm-kit
+python3 start.py
 ```
 
-Start your agent in that folder and tell it:
+It shows what it found and which models it wants to try, and asks before downloading anything. To see the plan without starting, use `python3 start.py --plan`.
 
-> Read PROMPT.md and follow it.
-
-It shows you what it found and asks before downloading anything. You approve the list of models and the final choice.
+**Or use a coding agent.** Start one that can run terminal commands in that folder and tell it: *Read PROMPT.md and follow it.* It can also tune the winner, run it as a service and connect your AI app.
 
 **Set aside plenty of time and disk space.** Models are often 5 to 25 GB each, and testing takes from a few hours to a day. A shorter list is quicker.
+
+## How it picks models
+
+1. **Checks your computer:** graphics card and free GPU memory, RAM, processor and disk space.
+2. **Picks up to four models** from `bench/models.json`, using file sizes read live from Hugging Face. It aims for the longest chat that still leaves a choice, different model families, and two compression levels of the most promising model.
+3. **Downloads llama.cpp** for your hardware, then the models, and verifies every checksum. If one llama.cpp build doesn't work, it tries the next suitable one.
+4. **Tries each model** with a long message and a tool call. If one runs out of memory, it moves more of the model to RAM, then tries a smaller version, then another model. Models that are too slow are set aside.
+5. **Tests the ones that work**, then names the best and shows the command to run it.
+
+| Option | What it does |
+| --- | --- |
+| `--plan` | Only show the hardware and the plan |
+| `--count 6` | Test more or fewer models than four |
+| `--try-only` | Download and try the models, but skip the long tests |
+| `--gpu-memory 12` | Set the usable GPU memory in GB if it's detected wrongly; `0` uses the CPU |
+| `--folder PATH` | Where models and engines go (default `~/local-llm`) |
+| `--server PATH` | Use your own llama-server |
+| `--new` | Choose models again instead of continuing |
+
+The model list will age. To add a model, copy an entry in `bench/models.json`; the notes at the top explain the fields.
 
 ## What gets tested
 
@@ -54,9 +73,8 @@ These came from an earlier version of the tests. Its agent test used a full agen
 
 ## Run the tests yourself
 
-You don't need an agent to use the test scripts. You need:
+To choose the models yourself instead of using `start.py`, you need:
 
-- Python 3.10 or newer, with no extra packages
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) and one or more models in GGUF format
 - For the coding tasks: `bwrap` (bubblewrap) on Linux, or Docker or Podman. Without one, those 10 tasks are skipped.
 
@@ -79,6 +97,8 @@ If it's interrupted, run the same command again and it carries on where it stopp
 | Windows | Passes its automatic tests with a fake model, but not yet tried with a real one. See below. |
 | AMD, Intel, Apple Silicon | Should work with the right llama.cpp build, but not yet tried with a real model |
 
+`start.py` is newer. Its detection and model choice are tested with simulated cards from 4 to 96 GB, but it hasn't yet been tried on a computer with a real graphics card.
+
 GPU memory is read automatically on NVIDIA, on AMD under Linux, and on most cards under Windows. Elsewhere, use your system's own tool. Reports from other hardware are welcome as issues.
 
 ### On Windows
@@ -100,7 +120,9 @@ GPU memory is read automatically on NVIDIA, on AMD under Linux, and on most card
 
 | Path | Contents |
 | --- | --- |
-| `PROMPT.md` | Instructions for the coding agent |
+| `start.py` | Detects the hardware, then picks, downloads, tries and tests models |
+| `bench/models.json` | The models it can pick from |
+| `PROMPT.md` | Instructions for a coding agent |
 | `bench/bench.py` | Runs the tests and writes the report |
 | `bench/config.example.json` | Settings to copy and edit |
 | `bench/quality.py`, `bench/tasks_*.py` | The 54 quality tasks |
@@ -108,7 +130,7 @@ GPU memory is read automatically on NVIDIA, on AMD under Linux, and on most card
 | `bench/sandbox.py` | Runs model-written code safely |
 | `tests/` | Tests for the kit itself, using a fake model server |
 
-After changing the scripts, run `python3 -m unittest discover tests`. It takes about a minute and needs no model or GPU.
+After changing the scripts, run `python3 -m unittest discover tests`. It takes a minute or two and needs no model or GPU.
 
 ## License
 

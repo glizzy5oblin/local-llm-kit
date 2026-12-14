@@ -1,0 +1,510 @@
+#!/usr/bin/env python3
+"""Finds out what this computer can run, downloads several models that should suit it, tries each one and tests them.
+Python 3.10+, no packages needed. It shows its plan and asks before downloading anything.
+
+  python3 start.py            do everything
+  python3 start.py --plan     only show the hardware and the plan
+
+If it is interrupted, run the same command again: it carries on where it stopped. Use --new to choose models again.
+"""
+import argparse, ctypes, glob, hashlib, json, os, platform, re, shutil, socket, subprocess, sys, tarfile, time, urllib.error, urllib.request, zipfile
+
+ROOT = os.path.dirname(os.path.abspath(__file__)); BENCH = os.path.join(ROOT, "bench"); sys.path.insert(0, BENCH)
+import bench, tasks_tools
+
+MIB = 2**20
+HF = "https://huggingface.co"; RELEASES = "https://api.github.com/repos/ggml-org/llama.cpp/releases"
+CONTEXTS = [131072, 65536, 32768, 16384, 8192]
+OVERHEAD = 250                                  # MiB a GPU backend uses for itself
+MEMORY_ERROR = r"out of memory|unable to allocate|failed to allocate|alloc|doesn't fit|server crashed|not ready in time"
+
+# ---------- hardware ----------
+def run(*cmd, timeout=60):
+    """Output of a command, or "" if it can't be run."""
+    try: return subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout).stdout
+    except (OSError, subprocess.TimeoutExpired): return ""
+
+def read(path):
+    try:
+        with open(path) as f: return f.read().strip()
+    except OSError: return ""
+
+def memory():
+    """Total and available RAM in MiB."""
+    if sys.platform == "win32":
+        class Status(ctypes.Structure):
+            _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [(n, ctypes.c_ulonglong) for n in ("total", "free", "a", "b", "c", "d", "e")]
+        s = Status(); s.length = ctypes.sizeof(s); ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(s)); return s.total // MIB, s.free // MIB
+    if sys.platform == "darwin":
+        total = int(run("sysctl", "-n", "hw.memsize") or 0) // MIB; return total, max(0, total - max(4096, total // 5))   # macOS keeps memory full on purpose
+    m = {k: int(v) // 1024 for k, v in re.findall(r"^(\w+):\s+(\d+) kB", read("/proc/meminfo"), re.M)}
+    return m.get("MemTotal", 0), m.get("MemAvailable", 0)
+
+def parse_nvidia(text, banner, ram=0, ram_free=0):
+    """Cards from nvidia-smi's CSV output (name, total, used, compute capability) and its normal output."""
+    v = re.search(r"CUDA(?: \w+)? Version:\s*(\d+)\.(\d+)", banner); out = []
+    for line in text.splitlines():
+        p = [x.strip() for x in line.split(",")]
+        if len(p) < 4: continue
+        if not p[1].isdigit():   # chips such as DGX Spark and Jetson report no memory of their own, because they share the computer's
+            if "N/A" not in p[1] and "Not Supported" not in p[1]: continue
+            out.append(dict(vendor="nvidia", name=p[0], total=ram, free=ram_free, shared=True, unified=True, cuda=(int(v[1]), int(v[2])) if v else None, old=False)); continue
+        out.append(dict(vendor="nvidia", name=p[0], total=int(p[1]), free=int(p[1]) - int(p[2]) if p[2].isdigit() else int(p[1]), shared=False,
+                        cuda=(int(v[1]), int(v[2])) if v else None, old=p[3].replace(".", "", 1).isdigit() and float(p[3]) < 7.5))
+    return out
+
+def linux_gpus(root="/sys/class/drm", cpu=None, ram_free=0):
+    out = []; big_apu = "ryzen ai max" in (read("/proc/cpuinfo") if cpu is None else cpu).lower()   # fast graphics that use normal RAM
+    for d in sorted(glob.glob(root + "/card[0-9]*/device")):
+        if "-" in os.path.basename(os.path.dirname(d)): continue   # a monitor socket, not a card
+        vendor = {"0x1002": "amd", "0x8086": "intel", "0x10de": "nvidia"}.get(read(d + "/vendor"))
+        if not vendor: continue
+        slot = os.path.basename(os.path.realpath(d)); name = re.sub(r"^.*?: ", "", run("lspci", "-s", slot).strip()) or f"{vendor} graphics"
+        total = int(read(d + "/mem_info_vram_total") or 0) // MIB; used = int(read(d + "/mem_info_vram_used") or 0) // MIB
+        if vendor == "intel":   # no memory counter, but the card's largest address window normally covers all of its memory
+            sizes = [int(e, 16) - int(s, 16) + 1 for s, e, *_ in (l.split() for l in read(d + "/resource").splitlines()) if int(e, 16)]
+            total = max(sizes, default=0) // MIB if not slot.startswith("0000:00:") else 0
+        g = dict(vendor=vendor, name=name, total=total, free=total - used, shared=total < 3000)
+        if vendor == "amd" and g["shared"] and big_apu:
+            pool = int(read(d + "/mem_info_gtt_total") or 0) // MIB; g.update(total=pool, free=min(pool, ram_free), unified=True)
+        out.append(g)
+    return out
+
+def windows_gpus():
+    """Reads the display drivers' registry entries, because the usual Windows query stops at 4 GB."""
+    ps = r"""Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -ErrorAction SilentlyContinue |
+      ForEach-Object { "$($_.DriverDesc)|$($_.'HardwareInformation.qwMemorySize')" }"""
+    out = []
+    for line in run("powershell", "-NoProfile", "-NonInteractive", "-Command", ps).splitlines():
+        name, _, size = line.strip().partition("|"); total = int(size) // MIB if size.isdigit() else 0
+        vendor = next((v for k, v in (("nvidia", "nvidia"), ("amd", "amd"), ("radeon", "amd"), ("intel", "intel")) if k in name.lower()), None)
+        if vendor: out.append(dict(vendor=vendor, name=name, total=total, free=total - min(1024, total // 8), shared=total < 3000))
+    return out
+
+def detect():
+    """What this computer has. Sizes are in MiB."""
+    total, free = memory(); arch = {"amd64": "x64", "x86_64": "x64", "arm64": "arm64", "aarch64": "arm64"}.get(platform.machine().lower(), platform.machine())
+    hw = dict(os={"win32": "win", "darwin": "macos"}.get(sys.platform, "linux"), arch=arch, threads=os.cpu_count() or 1, ram=total, ram_free=free, gpus=[], notes=[])
+    if hw["os"] == "macos":
+        if arch == "arm64":
+            limit = int(run("sysctl", "-n", "iogpu.wired_limit_mb") or 0) or int(total * (.67 if total <= 36864 else .75))   # macOS's own cap on the GPU's share
+            hw["gpus"] = [dict(vendor="apple", name=run("sysctl", "-n", "machdep.cpu.brand_string").strip(), total=total, free=min(limit, free), shared=True, unified=True)]
+        return hw
+    if shutil.which("nvidia-smi"):
+        hw["gpus"] = parse_nvidia(run("nvidia-smi", "--query-gpu=name,memory.total,memory.used,compute_cap", "--format=csv,noheader,nounits"), run("nvidia-smi"), total, free)
+    others = windows_gpus() if hw["os"] == "win" else linux_gpus(ram_free=free)
+    if any(g["vendor"] == "nvidia" for g in others) and not hw["gpus"]:
+        hw["notes"].append("There is an NVIDIA card, but its driver isn't working (nvidia-smi gave no answer). Install the driver to use it.")
+    hw["gpus"] += [g for g in others if g["vendor"] != "nvidia"]; return hw
+
+def choose_device(hw, gpu_gb=None):
+    """Adds what the models will run on: vendor, usable GPU memory ("gpu", 0 for CPU only) and usable RAM ("cpu")."""
+    reserve = {"win": 800}.get(hw["os"], 300); hw["cpu"] = max(0, hw["ram_free"] - max(300, hw["ram"] // 20)); hw["vendor"] = None; hw["gpu"] = 0
+    by = {}
+    for g in hw["gpus"]:
+        if g.get("unified") or not g["shared"]: by.setdefault(g["vendor"], []).append(g)
+    if gpu_gb is not None:
+        named = [g["vendor"] for g in hw["gpus"]]; hw["vendor"] = (next(iter(by), None) or next(iter(named), "other")) if gpu_gb > 0 else None; hw["gpu"] = int(gpu_gb * 1024)
+    elif by:
+        usable = {v: sum(max(0, g["free"] - reserve) for g in gs) for v, gs in by.items()}; v = max(usable, key=usable.get)
+        if usable[v] >= 1500: hw["vendor"], hw["gpu"] = v, usable[v]
+    if any(g.get("unified") for g in by.get(hw["vendor"], [])): hw["cpu"] = 0   # the same memory, so nothing extra to move layers to
+    return hw
+
+# ---------- choosing models ----------
+def catalog():
+    with open(os.path.join(BENCH, "models.json"), encoding="utf-8") as f: return json.load(f)["models"]
+
+def fetch(url):
+    q = urllib.request.Request(url, headers={"Accept": "application/json"})
+    for wait in (2, 5, None):
+        try:
+            with urllib.request.urlopen(q, timeout=60) as r: return json.load(r)
+        except (OSError, ValueError) as e:
+            if wait is None or getattr(e, "code", 0) in (401, 403, 404): raise
+            time.sleep(wait)
+
+def model_files(m):
+    """{quant: [(path, size, sha256), ...]} for the quants in the catalog that really exist."""
+    tree = fetch(f"{HF}/api/models/{m['repo']}/tree/main?recursive=true"); out = {}
+    for q in m["quants"]:
+        fs = sorted((f["path"], f["size"], f["lfs"]["oid"]) for f in tree if f.get("lfs") and re.search(rf"-{re.escape(q)}(-\d{{5}}-of-\d{{5}})?\.gguf$", f["path"])
+                    and not re.match(r"(mtp|mmproj|dflash|dspark|imatrix)", os.path.basename(f["path"]), re.I))
+        n = re.search(r"-of-(\d{5})\.gguf$", fs[0][0]) if fs else None
+        if fs and len(fs) == (int(n[1]) if n else 1): out[q] = fs
+    return out
+
+def need(m, files, ctx, moved=0, gpu=True):
+    """(GPU MiB, RAM MiB) with the experts of `moved` layers kept in RAM. Without a GPU, the first number is RAM."""
+    weights = sum(s for _, s, _ in (files[:-1] if m.get("table_shard") else files)) / MIB
+    experts = weights * m.get("expert_share", 0) * moved / m.get("moe_layers", 1)
+    return round(weights * (1 - m["off_gpu"] * gpu) - experts + m["fixed_mib"] + m["mib_per_1k"] * ctx / 1024 + OVERHEAD * gpu), round(experts)
+
+def options(m, files, hw, ctx):
+    """Ways to run one model here, best first, as (quant, layers moved to RAM)."""
+    if ctx > m["max_context"]: return []
+    if not hw["gpu"]:   # heavier versions and big dense models are too slow without a GPU
+        qs = [q for q in files if not re.search(r"Q[568]_", q)] or list(files)
+        return [(q, 0) for q in qs if need(m, files[q], ctx, gpu=False)[0] <= hw["cpu"] and (m.get("moe_layers") or need(m, files[q], 0, gpu=False)[0] < 8000)]
+    light, heavy = [], []
+    for q in files:
+        for n in range(m.get("moe_layers", 0) + 1):
+            g, r = need(m, files[q], ctx, n)
+            if g <= hw["gpu"]:
+                if r <= max(0, hw["cpu"] - 2048): (light if n <= m.get("moe_layers", 0) / 4 else heavy).append((q, n))
+                break
+    return light + sorted(heavy, key=lambda o: o[1])   # moving a few layers costs little speed, moving many costs more
+
+def entry(m, files, q, n, ctx, gpu):
+    g, r = need(m, files[q], ctx, n, bool(gpu))
+    return dict(model=m, quant=q, files=files[q], moved=n, gpu=g, ram=r, size=sum(s for _, s, _ in files[q]), name=f"{m['name']}-{q.lower()}")
+
+def download_size(plan, have=()):
+    """Bytes to download. Files that several versions share are counted once."""
+    return sum({sha: s for e in plan for _, s, sha in e["files"] if sha not in have}.values())
+
+def choose_models(models, hw, count, disk):
+    """Returns (context, plan, reserves). models: [(catalog entry, {quant: files})]; disk: bytes that may be used."""
+    ladder = CONTEXTS if hw["gpu"] else [c for c in CONTEXTS if c <= (32768 if hw["threads"] >= 16 else 16384)]; best = None
+    for ctx in ladder:   # the longest context that gives a real choice
+        opts = [(m, f, o) for m, f in models if (o := options(m, f, hw, ctx))]
+        if best is None or len(opts) > len(best[1]): best = (ctx, opts)
+        if len(opts) >= min(3, count): best = (ctx, opts); break
+    ctx, opts = best; plan = []; families = set(); left = []
+    opts.sort(key=lambda x: need(x[0], x[1][x[2][0][0]], ctx, x[2][0][1])[1] > 8192)   # models that keep a lot in RAM are slow, so they come last
+    for m, f, o in opts:
+        e = entry(m, f, *o[0], ctx, hw["gpu"])
+        if m["family"] in families or len(plan) >= count: left.append(e)
+        elif download_size(plan + [e]) <= disk: plan.append(e); families.add(m["family"])
+    if plan and count >= 4:   # a second compression level of the most promising model
+        m, f, o = next(x for x in opts if x[0] is plan[0]["model"]); q0, n0 = o[0]
+        other = next((x for x in o if x[0] != q0 and (x[1] == 0 if n0 else True)), None)
+        if other:
+            e = entry(m, f, *other, ctx, hw["gpu"]); keep = plan[:count - 1]
+            if download_size(keep + [e]) <= disk: left = plan[count - 1:] + left; plan = [keep[0], e, *keep[1:]]
+    for e in list(left):
+        if len(plan) < count and download_size(plan + [e]) <= disk: plan.append(e); left.remove(e)
+    return ctx, plan, left
+
+# ---------- downloads ----------
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while b := f.read(8 * MIB): h.update(b)
+    return h.hexdigest()
+
+def download(url, path, size, sha, same=()):
+    """Downloads to `path`, continuing a partial file, and checks the size and checksum. same: local files that may have identical contents."""
+    if os.path.exists(path) and os.path.getsize(path) == size: return   # only complete, checked files get this name
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    for s in same:
+        if s != path and os.path.exists(s) and os.path.getsize(s) == size:
+            try: os.link(s, path)
+            except OSError: shutil.copyfile(s, path)
+            return
+    part = path + ".part"; name = os.path.basename(path); shown = 0; failed = 0
+    while True:
+        have = os.path.getsize(part) if os.path.exists(part) else 0
+        if have > size: os.remove(part); have = 0
+        if have == size: break
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"Range": f"bytes={have}-"} if have else {}), timeout=60) as r:
+                with open(part, "ab" if have and r.status == 206 else "wb") as f:
+                    have = f.tell()
+                    while b := r.read(MIB):
+                        f.write(b); have += len(b); failed = 0
+                        if time.time() - shown > (1 if sys.stdout.isatty() else 60):
+                            shown = time.time(); print(f"   {name}: {have / 1e9:.1f} of {size / 1e9:.1f} GB", end="\r" if sys.stdout.isatty() else "\n", flush=True)
+            if have < size: raise OSError("the connection closed early")
+        except OSError as e:
+            failed += 1
+            if failed > 5 or getattr(e, "code", 0) in (401, 403, 404): raise RuntimeError(f"could not download {name}: {e}") from None
+            time.sleep(5 * failed)
+    print(f"   {name}: checking{' ' * 30}", flush=True)
+    if sha256(part) != sha: os.remove(part); raise RuntimeError(f"{name} doesn't match its published checksum, so it was deleted")
+    os.replace(part, path)
+
+def unpack(archive, folder):
+    """Unpacks into `folder`, refusing anything that would land outside it."""
+    top = os.path.realpath(folder); inside = lambda p: os.path.commonpath([top, os.path.realpath(p)]) == top
+    if archive.endswith(".zip"):
+        with zipfile.ZipFile(archive) as z:
+            if not all(inside(os.path.join(top, n)) for n in z.namelist()): raise RuntimeError("unsafe path in " + archive)
+            z.extractall(top)
+        return
+    with tarfile.open(archive) as t:
+        for x in t.getmembers():
+            p = os.path.join(top, x.name); ok = x.isreg() or x.isdir() or x.issym() or x.islnk()
+            if x.issym(): ok = not os.path.isabs(x.linkname) and inside(os.path.join(os.path.dirname(p), x.linkname))
+            if x.islnk(): ok = inside(os.path.join(top, x.linkname))
+            if not ok or not inside(p): raise RuntimeError("unsafe path in " + archive)
+        t.extractall(top, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
+
+# ---------- llama.cpp ----------
+def release():
+    """The newest stable llama.cpp release that has programs attached: (tag, {file name: asset})."""
+    r = fetch(RELEASES + "/latest"); note = next((a for a in r["assets"] if a["name"] == "nightly-tag.txt"), None)
+    if note:   # stable releases only name the build that holds their files
+        with urllib.request.urlopen(note["browser_download_url"], timeout=60) as f: tag = f.read(100).decode().strip()
+        if not re.fullmatch(r"b\d+", tag): raise RuntimeError(f"unexpected llama.cpp build name: {tag!r}")
+        r = fetch(f"{RELEASES}/tags/{tag}")
+    return r["tag_name"], {a["name"]: a for a in r["assets"]}
+
+def engine_choices(names, hw):
+    """Builds to try, best first, as (backend, [file names])."""
+    arch = hw["arch"]; out = []
+    if hw["os"] == "macos": return [("Metal" if arch == "arm64" else "CPU", [n]) for n in names if re.fullmatch(rf"llama-b\d+-bin-macos-{arch}\.tar\.gz", n)]
+    sysname, ext = ("win", r"\.zip") if hw["os"] == "win" else ("ubuntu", r"\.tar\.gz")
+    find = lambda what: [n for n in names if re.fullmatch(rf"llama-b\d+-bin-{sysname}-{what}{arch}{ext}", n)]
+    if hw["vendor"] == "nvidia":
+        card = next((g for g in hw["gpus"] if g["vendor"] == "nvidia"), {}); have = card.get("cuda") or (12, 4); fits = []
+        for n in find(r"cuda-[\d.]+-"):
+            v = tuple(map(int, re.search(r"cuda-(\d+)\.(\d+)", n).groups()))
+            if v[0] > have[0] or (card.get("old") and v[0] > 12): continue   # CUDA 13 dropped cards older than the GTX 16 series
+            lib = [x for x in names if x.startswith("cudart-") and x.endswith(n[n.index(f"bin-{sysname}"):])]
+            fits.append((v <= have, v, n, lib))
+        out += [("CUDA", [n, *lib]) for *_, n, lib in sorted(fits, reverse=True)]
+    if hw["vendor"] == "amd" and (hw["os"] == "win" or os.path.isdir("/opt/rocm")): out += [("ROCm", [n]) for n in find(r"rocm-[\d.]+-")]
+    if hw["vendor"]: out += [("Vulkan", [n]) for n in find("vulkan-")]
+    return out + ([("CPU", [n]) for n in find("cpu-" if sysname == "win" else "")] if not hw["vendor"] else [])
+
+def install_engine(tag, assets, files, folder):
+    """Downloads and unpacks one build. Returns (server path, library path)."""
+    here = os.path.join(folder, "engines", re.sub(r"\.(zip|tar\.gz)$", "", files[0])); done = os.path.join(here, "installed")
+    if not os.path.exists(done):
+        shutil.rmtree(here, ignore_errors=True); os.makedirs(here)
+        for n in files:
+            a = assets[n]; kind, _, sha = (a.get("digest") or "").partition(":")
+            if kind != "sha256": raise RuntimeError(f"{n} has no published checksum")
+            p = os.path.join(folder, "downloads", tag, n); download(a["browser_download_url"], p, a["size"], sha); unpack(p, here); os.remove(p)
+        open(done, "w").close()
+    exe = "llama-server.exe" if os.name == "nt" else "llama-server"
+    server = next(iter(glob.glob(os.path.join(glob.escape(here), "**", exe), recursive=True)), None)
+    if not server: raise RuntimeError(f"no {exe} in {files[0]}")
+    libs = {os.path.dirname(p) for e in ("*.dll", "*.so*", "*.dylib") for p in glob.glob(os.path.join(glob.escape(here), "**", e), recursive=True)}
+    return server, os.pathsep.join(sorted(libs))
+
+def engine_problem(server, libs, gpu):
+    """Why this build can't be used here, or None."""
+    k = {"darwin": "DYLD_LIBRARY_PATH", "win32": "PATH"}.get(sys.platform, "LD_LIBRARY_PATH")
+    env = dict(os.environ, **{k: os.pathsep.join(filter(None, [libs, os.environ.get(k)]))})
+    try: p = subprocess.run([server, "--list-devices"], capture_output=True, text=True, errors="replace", env=env, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e: return str(e)[:200]
+    if p.returncode: return ((p.stderr or p.stdout).strip().splitlines() or ["it doesn't start"])[-1][:200]
+    devices = p.stdout.partition("Available devices:")[2].strip()
+    if gpu and (not devices or "(none)" in devices): return "it doesn't see the graphics card"
+    for l in devices.splitlines() if gpu else []: print("   found", l.strip())
+    return None
+
+def get_engine(hw, folder, skip=0):
+    """Installs the first build that works. Returns (server, library path, position in the list), or None."""
+    tag, assets = release(); choices = engine_choices(assets, hw)
+    for i, (backend, files) in list(enumerate(choices))[skip:]:
+        print(f"== llama.cpp {tag}, {backend}", flush=True)
+        try: server, libs = install_engine(tag, assets, files, folder); bad = engine_problem(server, libs, bool(hw["gpu"]))
+        except (RuntimeError, OSError) as e: bad = str(e)
+        if not bad: return server, libs, i
+        print("   can't use this build:", bad)
+    return None
+
+# ---------- test settings ----------
+def settings(hw, ctx, server, libs):
+    """The config for bench.py, scaled to this computer. Every model gets the same one."""
+    with open(os.path.join(BENCH, "config.example.json"), encoding="utf-8") as f: c = json.load(f)
+    with socket.socket() as s:
+        try: s.bind(("127.0.0.1", c["port"]))
+        except OSError:
+            with socket.socket() as t: t.bind(("127.0.0.1", 0)); c["port"] = t.getsockname()[1]
+    c.update(made_by="start.py", target_context=ctx, server=server, library_path=libs, models={})
+    if not hw["gpu"]: c["common_args"][c["common_args"].index("-ngl") + 1] = "0"
+    c["contexts"] = [x for x in c["contexts"] if x <= ctx] if ctx >= 65536 else [ctx // 2, ctx]
+    lanes = [l for l in c["lanes"] if l[0] * l[1] <= ctx] if hw["gpu"] else []; c["lanes"] = lanes or [[4, ctx // 4, 256]]
+    job = int(ctx * .687); c["agent"].update(context=ctx, job_tokens=job if ctx < 131072 else 90000, files=min(12, max(3, ctx // 10000)))
+    if ctx < 131072:
+        n = max(1, min(4, ctx * 3 // 4 // 24576))
+        c["quality"] = dict(lanes=n, context_per_lane=min(ctx, 24576), long_context=ctx, long_document_tokens=max(4000, int(ctx * .42)))
+    v = c["tune"]["variants"] if hw["gpu"] else [[], *(["-t", str(t)] for t in sorted({max(1, hw["threads"] // 2), hw["threads"]}))]
+    c["tune"] = dict(context=ctx, variants=v); return c
+
+def write_config(c, path):
+    with open(path + ".new", "w", encoding="utf-8") as f: json.dump(c, f, indent=2)
+    os.replace(path + ".new", path)
+
+# ---------- trying models ----------
+def try_model(name, ctx, gpu=True):
+    """Loads the model at full context, then checks reading, writing and a tool call. Returns (problem, measurements)."""
+    err = bench.start(name, "try", 1, ctx); r = {}
+    if err: return err, r
+    print("   loaded; now reading a test message" + ("" if gpu else " (this can take a few minutes without a graphics card)"), flush=True)
+    try:
+        with bench.Peak() as p:
+            text = "".join(bench.notes(min(3000 if gpu else 400, ctx // 4)))   # a long first message finds setups that load but crash when used
+            t = bench.chat([{"role": "user", "content": text + "\nIgnore the notes. Explain in a few sentences how a bicycle stays upright."}], max_tokens=200)
+            r.update(read=t["timings"]["prompt_per_second"], write=t["timings"]["predicted_per_second"])
+            m = bench.chat([{"role": "user", "content": "Set a timer for an hour and 25 minutes."}], tools=[t for t in tasks_tools.TOOLS if t["function"]["name"] in ("set_timer", "get_weather")], max_tokens=1500)
+            r["tools"] = any(c["function"]["name"] == "set_timer" for c in m["choices"][0]["message"].get("tool_calls") or [])
+        r["gpu_mib"] = p.gpu; note = p.note().get("note", "")
+        return ("doesn't fit: " + note if "can't be trusted" in note else None), r
+    except Exception as e: return bench.failure(e), r
+    finally: bench.stop()
+
+def next_step(e, files, hw, ctx):
+    """What to try after a memory problem: a few more layers in RAM, else a smaller version."""
+    m = e["model"]; n = e["moved"] + max(2, m.get("moe_layers", 0) // 8)
+    if hw["gpu"] and hw["cpu"] and n <= m.get("moe_layers", 0) and e["retries"] < 2 and need(m, e["files"], ctx, n)[1] <= hw["cpu"] - 2048:
+        return dict(entry(m, files, e["quant"], n, ctx, hw["gpu"]), retries=e["retries"] + 1, smaller=e["smaller"])
+    qs = list(files); smaller = qs[qs.index(e["quant"]) + 1:]
+    if not smaller or e["smaller"] >= 2: return None
+    q = smaller[0]; moved = next((n for q2, n in options(m, files, hw, ctx) if q2 == q), e["moved"])
+    return dict(entry(m, files, q, moved, ctx, hw["gpu"]), retries=0, smaller=e["smaller"] + 1)
+
+def hours(c, r):
+    """A very rough time for all tests of one model."""
+    a, q = c["agent"], c["quality"]; lanes = sum(n * each for n, each, _ in c["lanes"])
+    reads = sum(c["contexts"]) + lanes + a["job_tokens"] + q["long_document_tokens"]; writes = 54 * 1500 + 5000 + sum(n * 384 for n, *_ in c["lanes"])
+    return (reads / max(r["read"], .1) + writes / max(r["write"], .1)) / 3600
+
+def get_model(e, folder):
+    where = lambda x, p: os.path.join(folder, "models", x["model"]["repo"].replace("/", "--"), *p.split("/"))
+    for p, size, sha in e["files"]:
+        same = glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.dirname(where(e, p)))), "**", "*.gguf"), recursive=True) if e["model"].get("table_shard") else []
+        same = [s for s in same if os.path.getsize(s) == size and SHAS.get(s) == sha]
+        download(f"{HF}/{e['model']['repo']}/resolve/main/{p}", where(e, p), size, sha, same); SHAS[where(e, p)] = sha
+    return where(e, e["files"][0][0])
+SHAS = {}
+
+def try_all(plan, reserves, files, hw, ctx, c, folder, config, engine):
+    """Downloads and tries models until enough of them work. Returns {name: measurements}."""
+    want = len(plan); queue = [dict(e, retries=0, smaller=0) for e in plan + reserves]; good, slow, seen = {}, {}, set(); floor = 3 if hw["gpu"] else 1.5
+    while queue and len(good) < want:
+        e = queue.pop(0); name = e["name"]
+        if (name, e["moved"]) in seen or name in good: continue
+        seen.add((name, e["moved"])); moved = f", {e['moved']} layers' experts in RAM" if e["moved"] else ""
+        print(f"== Trying {name}{moved}", flush=True)
+        if download_size([e], {s for p, s in SHAS.items() if os.path.exists(p)}) > shutil.disk_usage(folder).free - 2e9 + partial(e, folder):
+            print("   skipped: not enough disk space"); continue
+        try: path = get_model(e, folder)
+        except RuntimeError as x: print("   skipped:", x); continue
+        bench.CFG["models"][name] = dict(path=path, args=[*e["model"].get("args", []), *(["--n-cpu-moe", str(e["moved"])] if e["moved"] else [])])
+        err, r = try_model(name, ctx, bool(hw["gpu"]))
+        if err and not good and not slow and not re.search(MEMORY_ERROR, err, re.I) and engine[2] is not None and hw["gpu"]:
+            other = get_engine(hw, folder, engine[2] + 1)   # the first model failed for another reason, so suspect the build
+            if other:
+                engine[:] = other; bench.CFG.update(server=other[0], library_path=other[1]); c.update(server=other[0], library_path=other[1]); err, r = try_model(name, ctx, bool(hw["gpu"]))
+        setup = bench.CFG["models"].pop(name)
+        if err:
+            print("   didn't work:", err)
+            step = next_step(e, files[e["model"]["name"]], hw, ctx) if re.search(MEMORY_ERROR, err, re.I) else None
+            if step: queue.insert(0, step)
+            continue
+        print(f"   works: reads {r['read']:.0f} and writes {r['write']:.1f} tokens per second" + ("" if r["tools"] else "; it didn't use a tool when asked"), flush=True)
+        if r["write"] < floor: print("   set aside: too slow to be useful"); slow[name] = (setup, r); continue
+        good[name] = (setup, r)
+    if not good and slow: print("Every model is slow here, so the fastest one is used."); k = max(slow, key=lambda n: slow[n][1]["write"]); good[k] = slow[k]
+    c["models"] = {k: s for k, (s, _) in good.items()}; c["tried"] = {k: r for k, (_, r) in good.items()}
+    if good: write_config(c, config)
+    return c["tried"]
+
+def partial(e, folder):
+    """Bytes of this model that are already on the disk."""
+    d = os.path.join(folder, "models", e["model"]["repo"].replace("/", "--"))
+    return sum(os.path.getsize(p) for f, *_ in e["files"] for p in (os.path.join(d, *f.split("/")), os.path.join(d, *f.split("/")) + ".part") if os.path.exists(p))
+
+# ---------- the result ----------
+def recommend(c):
+    """Best model first, using the order in PROMPT.md: codes found, agent job, quality, writing speed."""
+    R = bench.results(); rows = []
+    for m in c["models"]:
+        g = [r for (a, t, _), r in R.items() if a == m and t == "long" and r.get("codes") == 3 and "can't be trusted" not in r.get("note", "")]
+        top = max(g, key=lambda r: r["setup"], default={}); a = next((r for (x, t, _), r in R.items() if x == m and t == "agent"), {})
+        s = [v for (x, t, _), r in R.items() if x == m and t == "quality" for v in (r.get("score") or {}).values()]
+        rows.append(dict(name=m, context=top.get("setup", 0), right=a.get("right", 0), fixed=bool(a.get("bug_fixed")), quality=sum(x[0] for x in s), tasks=sum(x[1] for x in s), write=top.get("write_tps", 0)))
+    return sorted(rows, key=lambda r: (r["context"], r["right"] + r["fixed"], r["quality"], r["write"]), reverse=True)
+
+def show_result(c, config):
+    rows = recommend(c); w = rows[0]; q = subprocess.list2cmdline if os.name == "nt" else __import__("shlex").join
+    if not w["context"]: print("\nNo model found all the hidden codes, so none is recommended. See bench/results/REPORT.md."); return
+    print(f"\nBest model here: {w['name']}. It passed a {w['context']}-token chat at {w['write']} tokens per second, got {w['right']} agent files right and scored {w['quality']}/{w['tasks']}.")
+    if len(rows) > 1 and rows[1]["context"] == w["context"] and abs(rows[1]["right"] - w["right"]) <= 1 and abs(rows[1]["quality"] - w["quality"]) <= 2:
+        print(f"{rows[1]['name']} is close behind. Each test ran once, so compare them again with:\n  {q([sys.executable, os.path.join(BENCH, 'bench.py'), 'all', '--redo', '--models', w['name'] + ',' + rows[1]['name'], '--config', config])}")
+    m = c["models"][w["name"]]; args = [c["server"] if isinstance(c["server"], str) else c["server"][0], "-m", m["path"], *c["common_args"], "-ub", "256", *m["args"], "-np", "1", "-c", str(w["context"]), "--host", "127.0.0.1", "--port", "8080"]
+    print("\nTo use it, run this and point your app at http://127.0.0.1:8080/v1:\n  " + q(args))
+    print(f"\nTo look for faster settings:\n  {q([sys.executable, os.path.join(BENCH, 'bench.py'), 'tune', '--models', w['name'], '--config', config])}")
+
+# ---------- main ----------
+def show_hardware(hw):
+    print(f"This computer: {platform.system()} {hw['arch']}, {hw['threads']} CPU threads, {hw['ram'] / 1024:.1f} GB RAM ({hw['ram_free'] / 1024:.1f} GB free)")
+    for g in hw["gpus"]:
+        size = "shares the computer's memory" if g["shared"] else f"{g['total'] / 1024:.1f} GB, {g['free'] / 1024:.1f} GB free"; print(f"Graphics: {g['name']} ({size})")
+    for n in hw["notes"]: print("Note:", n)
+    if hw["gpu"]: print(f"Models will run on the graphics card, using up to {hw['gpu'] / 1024:.1f} GB of its memory.")
+    else: print(f"Models will run on the CPU, using up to {hw['cpu'] / 1024:.1f} GB of RAM. This is much slower than a graphics card." + (" If you have a suitable card, give its memory with --gpu-memory." if hw["gpus"] else ""))
+
+def show_plan(ctx, plan, folder, fallback):
+    print(f"\nPlan: try {len(plan)} model{'s' * (len(plan) != 1)} with chats of up to {ctx} tokens\n")
+    for e in plan:
+        where = f"{e['gpu'] / 1024:.1f} GB" + (f", plus {e['ram'] / 1024:.1f} GB RAM" if e["ram"] else "")
+        print(f"  {e['name']:34} {e['size'] / 1e9:6.1f} GB download   needs about {where}")
+    print(f"\nTo download: at most {download_size(plan) / 1e9:.1f} GB of models plus llama.cpp, from Hugging Face and GitHub, into {folder}")
+    if fallback: print("If a model doesn't work, a smaller version or another model is downloaded instead, as long as there is disk space.")
+
+def ask(text, yes):
+    if yes: return True
+    if not sys.stdin.isatty(): print("Nothing was downloaded. Add --yes to go ahead without being asked."); return False
+    return input(text + " [y/N] ").strip().lower() in ("y", "yes")
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--plan", action="store_true", help="show the hardware and the plan, then stop"); ap.add_argument("--yes", action="store_true", help="don't ask before downloading")
+    ap.add_argument("--new", action="store_true", help="choose models again instead of continuing"); ap.add_argument("--count", type=int, default=4, help="how many models to test (default 4)")
+    ap.add_argument("--try-only", action="store_true", help="download and try the models, but don't run the long tests")
+    ap.add_argument("--folder", default="~/local-llm", help="where engines and models go (default ~/local-llm)")
+    ap.add_argument("--gpu-memory", type=float, metavar="GB", help="usable GPU memory, if it's detected wrongly; 0 means use the CPU")
+    ap.add_argument("--server", help="use this llama-server instead of downloading one"); a = ap.parse_args(argv)
+    if a.count < 1: ap.error("--count must be at least 1")
+    sys.stdout.reconfigure(errors="replace"); folder = os.path.abspath(os.path.expanduser(a.folder)); config = os.path.join(BENCH, "config.json"); c = None
+    if os.path.exists(config):
+        try:
+            with open(config, encoding="utf-8") as f: c = json.load(f)
+        except ValueError: c = {}
+    if c and c.get("made_by") == "start.py" and c.get("models") and not (a.new or a.plan):
+        print("Continuing with the models chosen earlier:", ", ".join(c["models"]), "(use --new to choose again)")
+    else:
+        hw = choose_device(detect(), a.gpu_memory); show_hardware(hw); print("\nLooking up models...", flush=True); models = []; files = {}; problem = None
+        for m in catalog():
+            try: f = model_files(m)
+            except (OSError, ValueError) as e: problem = e; print(f"   {m['name']} left out: {e}"); continue
+            if f: models.append((m, f)); files[m["name"]] = f
+        if not models: sys.exit(f"Could not read the model list from Hugging Face: {problem}")
+        base = folder
+        while not os.path.exists(base): base = os.path.dirname(base)
+        ctx, plan, reserves = choose_models(models, hw, a.count, shutil.disk_usage(base).free - 5e9)
+        if not plan: sys.exit("No model in bench/models.json fits the free memory and disk space. Close other programs or free up disk space, then try again.")
+        show_plan(ctx, plan, folder, bool(reserves))
+        if hw["os"] == "win" and hw["vendor"] == "nvidia": print("First, in NVIDIA Control Panel, set 'CUDA - Sysmem Fallback Policy' to 'Prefer No Sysmem Fallback' (see README).")
+        if a.plan: return 0
+        if not ask("\nDownload these and start?", a.yes): return 1
+        os.makedirs(folder, exist_ok=True)
+        if a.server: engine = [a.server, "", None]
+        else:
+            found = get_engine(hw, folder)
+            if not found: sys.exit("No llama.cpp build works here. Install or build llama-server yourself, then use --server PATH.")
+            engine = list(found)
+        if os.path.exists(config):
+            old = time.strftime("config.%Y%m%d-%H%M%S.json"); shutil.copyfile(config, os.path.join(BENCH, old)); print(f"Your earlier config was kept as bench/{old}")
+        c = settings(hw, ctx, engine[0], engine[1]); bench.CFG.clear(); bench.CFG.update(c, models={})
+        for d in ("logs", "answers"): os.makedirs(os.path.join(bench.OUT, d), exist_ok=True)
+        tried = try_all(plan, reserves, files, hw, ctx, c, folder, config, engine)
+        if not tried: sys.exit("None of the models worked. The logs in bench/results/logs say why.")
+        print(f"\n{len(tried)} model{'s work' if len(tried) != 1 else ' works'} here. Settings are in bench/config.json.")
+    if a.try_only: return 0
+    h = sum(hours(c, r) for r in c.get("tried", {}).values())
+    print(f"Testing them now. Very rough estimate: {max(1, round(h))} hour{'s' * (round(h) > 1)}. You can stop with Ctrl+C and run this again to carry on.\n", flush=True)
+    for command in ("check", "all"):
+        if subprocess.run([sys.executable, os.path.join(BENCH, "bench.py"), command, "--config", config]).returncode: sys.exit(f"bench.py {command} stopped. Fix the problem above, then run this again.")
+    bench.CFG.clear(); bench.CFG.update(c); show_result(c, config); return 0
+
+if __name__ == "__main__":
+    try: sys.exit(main())
+    except KeyboardInterrupt: print("\nStopped. Run the same command again to carry on."); sys.exit(130)
+    except (RuntimeError, OSError) as e: sys.exit(f"Stopped: {e}")
