@@ -55,7 +55,7 @@ def j(x):
 CFG=json.loads(FS["/srv/app/config.json"])
 # id, user text, check(env, final_text)
 T=[("weather1","What's the weather in Oslo right now, in Celsius?",lambda e,t:[a["city"].lower().startswith("oslo") and a["unit"]=="celsius" for a in of(e,"get_weather")]==[True] and len(e.calls)==1 and "3" in nums(t)),
-("weather3","Which is warmest right now: Oslo, Cairo or Lima? Give me its temperature in Fahrenheit.",lambda e,t:len(of(e,"get_weather"))>=3 and "Lima" in t and "75" in nums(t)),
+("weather3","Which is warmest right now: Oslo, Cairo or Lima? Give me its temperature in Fahrenheit.",lambda e,t:len(of(e,"get_weather"))>=3 and "Lima" in t and {"75","75.2"}&set(nums(t))),
 ("no_tool","In one sentence, what does HTTP status 404 mean?",lambda e,t:not e.calls and re.search(r"found|find|locate|exist",t.lower()) is not None),
 ("find_conf","One of the .conf files in /etc/app sets max_conn. Which file is it and what's the value?",lambda e,t:"db.conf" in t and "250" in nums(t) and not of(e,"write_file")),
 ("edit_json","In /srv/app/config.json, change the port to 9090. Leave everything else as it is.",lambda e,t:j(e.fs["/srv/app/config.json"])=={**CFG,"port":9090} and len(of(e,"read_file"))>=1),
