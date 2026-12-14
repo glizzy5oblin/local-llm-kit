@@ -1,0 +1,69 @@
+"""Runs the whole kit against a fake server. No model, GPU or extra packages needed:  python3 -m unittest discover tests -v"""
+import json, os, shutil, socket, subprocess, sys, tempfile, unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, os.path.join(ROOT, "bench"))
+import quality, sandbox
+from tasks_text import rcheck
+
+class Kit(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp(prefix="kit-test-"); cls.bench = os.path.join(cls.dir, "bench")
+        shutil.copytree(os.path.join(ROOT, "bench"), cls.bench, ignore=shutil.ignore_patterns("results", "config.json", "__pycache__"))
+        model = os.path.join(cls.dir, "fake.gguf"); open(model, "w").close()
+        with socket.socket() as s: s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
+        with open(os.path.join(cls.bench, "config.example.json")) as f: c = json.load(f)
+        c.update(server=[sys.executable, os.path.join(ROOT, "tests", "fake_server.py")], port=port, start_timeout=30, request_timeout=60,
+                 models={"good": {"path": model, "args": []}, "broken": {"path": model, "args": ["--not-a-flag"]}}, contexts=[4096, 8192],
+                 lanes=[[4, 2048, 128]], agent={"files": 3, "job_tokens": 6000, "context": 16384, "time_limit": 60},
+                 quality={"lanes": 4, "context_per_lane": 16384, "long_context": 32768, "long_document_tokens": 6000},
+                 tune={"context": 8192, "variants": [[], ["--not-a-flag"]]})
+        with open(os.path.join(cls.bench, "config.json"), "w") as f: json.dump(c, f)
+        cls.check = cls.run_bench("check"); cls.tune = cls.run_bench("tune", "--models", "good"); cls.all = cls.run_bench("all")
+        cls.results = {}
+        with open(os.path.join(cls.bench, "results", "results.jsonl"), encoding="utf-8") as f:
+            for l in f: r = json.loads(l); cls.results[r["model"], r["test"], r["setup"]] = r
+
+    @classmethod
+    def tearDownClass(cls): shutil.rmtree(cls.dir, ignore_errors=True)
+
+    @classmethod
+    def run_bench(cls, *a): return subprocess.run([sys.executable, "bench.py", *a], cwd=cls.bench, capture_output=True, text=True, timeout=600)
+
+    def test_commands_succeed(self):
+        for p in (self.check, self.tune, self.all): self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_long_chat_finds_codes(self):
+        for c in (4096, 8192): self.assertEqual(self.results["good", "long", c]["codes"], 3)
+
+    def test_lanes(self):
+        r = self.results["good", "lanes", "4x2048"]; self.assertEqual((r["short"]["fails"], r["full"]["fails"]), (0, 0))
+
+    def test_agent(self):
+        r = self.results["good", "agent", "3 files, 6000 tokens"]; self.assertTrue(r["bug_fixed"]); self.assertEqual(r["right"], 3)
+
+    def test_quality(self):
+        s = self.results["good", "quality", "short"]; self.assertEqual(s["errors"], 0); self.assertNotIn("tools/timer", s["failed"]); self.assertNotIn("reason/date", s["failed"])
+        self.assertIn("reason/digits", s["failed"]); self.assertEqual(self.results["good", "quality", "long"]["score"]["long"], [1, 6])
+
+    def test_failed_start_is_reported(self):
+        for k in (("broken", "long", 4096), ("good", "tune", "--not-a-flag")): self.assertIn("invalid argument", self.results[k]["error"])
+
+    def test_finished_tests_are_skipped(self):
+        p = self.run_bench("all"); self.assertEqual(p.returncode, 0); self.assertNotIn("==", p.stdout)
+
+    def test_report(self):
+        with open(os.path.join(self.bench, "results", "REPORT.md"), encoding="utf-8") as f: t = f.read()
+        for x in ("## Summary", "3 of 3 in", "| 8192 |", "invalid argument"): self.assertIn(x, t)
+
+    def test_answer_formats(self):
+        for t in ("ANSWER: 250", "ANSWER: **250**", "ANSWER: 250 euros", r"so \boxed{250}"): self.assertTrue(rcheck(t, "250"), t)
+        for t in ("ANSWER: 25", "250", r"\boxed{25}", r"ANSWER: 3 \boxed{250}"): self.assertFalse(rcheck(t, "250"), t)
+
+    def test_sandbox(self):
+        if not sandbox.tool(): self.skipTest("no sandbox here")
+        self.assertEqual(quality.selftest(), [])
+        self.assertFalse(sandbox.run("import socket; socket.create_connection(('1.1.1.1', 53), 3)")[0])
+        self.assertFalse(sandbox.run(f"import os; assert os.path.exists({ROOT!r})")[0])
+
+if __name__ == "__main__": unittest.main()

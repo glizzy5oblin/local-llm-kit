@@ -1,0 +1,193 @@
+# Set up and tune a local LLM server on this machine
+
+Set up a local LLM server for use with an AI agent, choosing the engine, model and settings to suit the hardware you find here. Choose by testing: compare several models one by one under the same conditions, then tune the winner. The test scripts are in the `bench` folder next to this file. Don't assume any particular GPU, vendor, memory size or operating system.
+
+## Goal
+
+- One chat with the longest context that runs well. Aim for 128K tokens, with 64K as the useful minimum for agent work. If this machine can't reach 64K at a usable speed, tell me what it can do and what the trade-offs are.
+- An OpenAI-compatible API on 127.0.0.1, running as a background service.
+- My agent app connected to it with the correct context limit. Ask me which app I use.
+
+## Ground rules
+
+- Inspect first, read-only. Tell me what you found and what you plan to do before downloading anything.
+- Keep everything in one folder, such as `~/local-llm` (engines, models, bin, bench).
+- Ask before using admin rights, changing drivers or editing existing configs. Back up any config you edit.
+- Download only from official sources and verify published checksums.
+- Check every flag against `llama-server --help` for the build you install. Flags differ between versions and backends.
+- Read the scripts in `bench` before running them. They start the model server, send it chats and write only to `bench/results`. Code written by the models runs in a sandbox, or not at all.
+- Don't change a test partway through. If a setting has to change, change it for every model and rerun.
+- Report measured results, including failures. Keep a dated log of changes and how to undo them.
+
+## Step 1: Inspect the hardware
+
+Find out:
+
+- Operating system and CPU, including core count and supported instruction sets
+- Every GPU: vendor, model, total and free memory, driver version. Note whether memory is dedicated or shared with the system.
+- Total and free RAM, and its speed if you can read it
+- Free disk space, and whether it's an SSD
+- What is already using GPU memory, including the desktop
+
+If there are both integrated and dedicated graphics, suggest running the monitor from the integrated one to free up memory.
+
+## Step 2: Choose the engine
+
+Default to llama.cpp, using an official prebuilt release where one exists:
+
+| Hardware | Backend to try |
+| --- | --- |
+| NVIDIA | CUDA, with a build that matches the driver |
+| AMD | ROCm if the card is supported, otherwise Vulkan |
+| Intel GPU | SYCL or Vulkan |
+| Apple Silicon | Metal |
+| No usable GPU | CPU build |
+
+If two backends could work, benchmark both briefly. Suggest a different engine only if it has a clear advantage here, and explain why.
+
+## Step 3: Shortlist 4 to 8 models
+
+Work out the memory budget first:
+
+- **GPU memory needed** = model weights kept on the GPU + context (KV cache) + working buffers + a safety margin of a few hundred MiB.
+- **Context grows with length**, and its cost per token varies a lot between models. Measure it by loading two context sizes and comparing.
+- **Shared memory** (Apple Silicon, integrated graphics): the model, the system and other apps share one pool, and the OS may cap the GPU's share. Leave room for normal use.
+- **Several GPUs**: the model can be split across them, but check that it beats using the fastest one alone.
+
+Then pick candidates:
+
+- **Mixture-of-experts (MoE) models** suit limited GPU memory best. They use only a few experts per token, so some can sit in RAM at a modest cost in speed.
+- **Dense models** slow down sharply when they spill into RAM. Choose one that fits entirely on the GPU with its context.
+- **Compression**: use the least compressed version that leaves room for the context. A larger, heavily compressed model can still beat a smaller, lightly compressed one, so test instead of assuming.
+- **File size can mislead.** Some models include large tables that stay off the GPU. Read the model page.
+- The model must support tool calls and have been trained for the context length you want.
+
+Look up current models and shortlist 4 to 8 that should fit. Vary them: different families and sizes, at least one MoE model if any fits, and two compression levels of the most promising one.
+
+Show me the list with download sizes, why each is there, the total download and a rough estimate of the testing time. Eight models took most of a day on the example machine below. Let me approve or trim the list before you download anything. If time or disk space is short, test fewer models instead of skipping tests.
+
+## Step 4: Set up the tests
+
+1. Copy `bench/config.example.json` to `bench/config.json`. Fill in the server path, and each model's path and the sampling settings its page recommends.
+2. Adjust `common_args` for this hardware. The example keeps the whole model on the GPU with a q8 context cache. Every model gets the same ones.
+3. Leave speed tricks such as drafting off for now, so every model is compared on equal terms. If a model can't fit its test without moving some layers to RAM, add the smallest amount that works to that model's `args`, and say so in the results.
+4. If this machine can't reach 128K, lower `contexts`, the agent job and the quality sizes for every model. Keep the agent's `job_tokens` at about 70% of its `context`.
+5. From the `bench` folder, run `python3 bench.py check` and fix anything marked PROBLEM. Coding tasks need `bwrap` (Linux), Docker or Podman; without one they are skipped for every model.
+6. Start each model once and confirm that a normal reply and a tool call both work.
+
+## Step 5: Test every model
+
+Close other programs that use the GPU, then run:
+
+```
+python3 bench.py all
+```
+
+It runs each test for every model before moving to the next test. Finished tests are skipped, so an interrupted run can be continued with the same command. Run it in the background and keep me posted.
+
+| Test | What it does | What it shows |
+| --- | --- | --- |
+| `long` | One chat at 32K, 64K, 96K and 128K, filled to 93%, with three hidden codes to find | Longest usable chat, reading and writing speed, memory |
+| `lanes` | 4 to 24 chats at once, short and then nearly full | What the machine can do when shared |
+| `agent` | Fixes a bug in one of three files, then reads 12 long files one at a time and reports a code from each | Whether it can finish a real job with a long memory |
+| `quality` | 54 tasks: coding, tools, reasoning, instructions and a long document | How good the answers are |
+
+If GPU memory can't be read here, note it yourself with the system's own tool during the `long` test.
+
+When it finishes, read `bench/results/REPORT.md` and show me the comparison. Check failures in `results/logs` and `results/answers` before blaming a model: a crash, a time limit or too strict a check is not a wrong answer.
+
+Then recommend a winner, in this order:
+
+1. It finds all three codes at the context I need.
+2. It does well on the agent job.
+3. Quality score. One or two points is within normal variation.
+4. Writing speed in a long chat, then reading speed.
+
+Each test runs once, and results vary. If the top two are close, rerun both with `--redo --models NAME1,NAME2`. Let me confirm the winner.
+
+## Step 6: Tune the winner
+
+Edit `variants` in the config's `tune` section, then run `python3 bench.py tune --models NAME`. It compares reading and writing speed for each set of settings, using three kinds of writing in an 11K chat. Start with the empty variant as the baseline.
+
+| Situation | Try |
+| --- | --- |
+| Memory left over | A less compressed version, then more context |
+| Full, MoE model | Move some layers' experts to RAM (`--n-cpu-moe`), with a GPU cache for the busy ones if the build has it (`--moe-cache-mib`) |
+| Full, dense model | More compression or less context before moving layers to RAM |
+| Writes slowly | Speculative drafting: the model's built-in MTP if it has it (`--spec-type draft-mtp`), or a small draft model |
+| Reads slowly | A larger `-ub`, if memory allows |
+| Low on RAM | Avoid offloading, and watch for swapping |
+| CPU only | Different thread counts (`-t`) |
+
+Test combinations as well as single changes. Sweep the number of layers moved, the cache size and the number of drafted tokens.
+
+Then add the best settings to the config as a new model entry, such as `NAME-tuned`, and run `python3 bench.py all --models NAME-tuned`. This shows whether tuning hurt anything, and whether the settings survive a full chat. A setup that nearly fills memory can start normally and crash on the first message. If that happens, free up more memory.
+
+## Step 7: Make it a service
+
+Write a small launcher with start, stop, status and logs that checks free memory first. Run it through the system's own service manager (a systemd user service, launchd or Task Scheduler) and restart it on failure. Ask me before starting it at boot.
+
+## Step 8: Connect the agent app
+
+- **Match the context limit to the server.** Check the loaded size with `curl -s http://127.0.0.1:8080/props` and look for `n_ctx`. Ignore `n_ctx_train`, which is what the model was trained for, not what is loaded.
+- **Set the limit per model, not globally.** A global limit can follow you to another model and be wrong there. Requests over the server's real limit fail.
+- **Turn on automatic context compression** if the app has it, so long chats shrink before they hit the limit.
+- **Check which reasoning levels the model accepts.** Some reject common values such as `medium`. Low is a good starting point for agent work.
+
+If the app is Hermes, use this in `~/.hermes/config.yaml`, leave `model.context_length` unset, and restart its gateway:
+
+```yaml
+providers:
+  local:
+    base_url: http://127.0.0.1:8080/v1
+    transport: chat_completions
+    default_model: my-model          # the server's --alias
+    models:
+      my-model:
+        context_length: 131072       # must equal the server's n_ctx
+compression:
+  enabled: true
+```
+
+Merge these into the existing sections instead of adding duplicates. Finish with a multi-step job in the app that reads several files.
+
+## Good to know
+
+- `-c` is the total for all lanes: 4 lanes of 16K needs `-np 4 -c 65536`. More lanes raise total speed but slow each chat.
+- Opening a long chat from scratch can take minutes. Later messages are usually quick, because only new text is read.
+- Keep the server on 127.0.0.1. To reach it from other devices, use a private network such as Tailscale. Never expose the port to the internet.
+
+## One worked example
+
+This shows what tuning can achieve. It is not a target or a set of values to copy.
+
+- **Hardware:** 12 GB NVIDIA RTX 3060, 8-core CPU, 32 GB RAM, Linux, with the monitor on integrated graphics.
+- **Choice:** llama.cpp b13171 (CUDA) with Qwen4 35B A3B, an MoE model, at UD-IQ1_M compression and 128K context. Despite the heavy compression, it won a test of eight options between 9B and 35B.
+- **Not directly comparable:** these agent results came from a full agent app that shortens old messages as the chat grows. The `agent` test in this kit uses a simpler built-in agent, so expect different numbers.
+- **Tuning:** experts for 12 layers in RAM, a 1 GiB expert cache on the GPU, and MTP drafting 2 tokens ahead.
+
+| Model | Agent: files right, time | Quality | Writing at 128K | GPU memory at 128K |
+| --- | --- | --- | --- | --- |
+| Qwen4 35B IQ1_M | 12 of 12, 5 min | 48/54 | 65 tokens/s | 11.6 GB |
+| Qwen4 35B IQ2_S | 12 of 12, 5 min | 47/54 | 59 tokens/s | 11.5 GB |
+| Inkling 2 Mini Q2_K_XL | 11 of 12, 33 min | 48/54 | 35 tokens/s | 11.5 GB |
+| Inkling 2 Mini IQ2_S | 12 of 12, 19 min | 47/54 | 36 tokens/s | 10.7 GB |
+| Ornith 1.5 9B Q6_K | 10 of 12, 4 min | 39/54 | 28 tokens/s | 9.0 GB |
+| MiniCPM5 15B Q4_K_M | 4 of 12, 32 min | 45/54 | 14 tokens/s | 10.6 GB |
+| Gemma 4 12B Q4_K_XL | 0 of 12, 10 min | 42/54 | 24 tokens/s | 8.6 GB |
+| Bonsai 2.5 27B | 6 of 12, 22 min | 45/54 | 15 tokens/s (at 112K) | 11.4 GB (at 112K) |
+
+The winner, before and after tuning:
+
+| With a ~121K-token chat | Before tuning | After tuning |
+| --- | --- | --- |
+| Writing | 64 tokens/s | 89 tokens/s |
+| Reading | 1,056 tokens/s | 793 tokens/s |
+| GPU memory | 11,859 MiB | 11,659 MiB |
+| RAM | about 1 GB | about 10 GB, mostly reclaimable file cache |
+
+Offloading alone was slower than the baseline, and drafting without the cache gained little. The combination is what paid off. The agent and quality tests weren't repeated after tuning, which is why this process now asks for it.
+
+## Finish with
+
+A short summary: the hardware found, the engine and model chosen and why, the final command, the model comparison table, the tuned results next to the untuned ones, how to start and stop the server, what you changed and how to undo it, and anything you couldn't test.

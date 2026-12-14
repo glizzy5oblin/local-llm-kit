@@ -1,0 +1,7 @@
+# your own settings and results
+bench/config.json
+bench/results/
+
+__pycache__/
+*.pyc
+*.gguf

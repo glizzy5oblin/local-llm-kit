@@ -1,0 +1,32 @@
+{
+  "server": "~/local-llm/engines/llama.cpp/llama-server",
+  "library_path": "",
+  "port": 8099,
+  "common_args": ["-ngl", "99", "-fit", "off", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0", "-no-kvu", "-b", "2048", "--jinja"],
+  "start_timeout": 600,
+  "request_timeout": 3600,
+
+  "models": {
+    "example-model-q4": {
+      "path": "~/local-llm/models/example/example-model-q4.gguf",
+      "args": ["--temp", "1.0", "--top-p", "0.95"]
+    }
+  },
+
+  "contexts": [32768, 65536, 98304, 131072],
+  "lanes": [[4, 12288, 256], [4, 16384, 256], [4, 24576, 256], [4, 32768, 256],
+            [8, 4096, 256], [8, 8192, 256], [8, 12288, 256],
+            [16, 2048, 128], [16, 3072, 128], [20, 2048, 128], [24, 2048, 128]],
+  "agent": {"files": 12, "job_tokens": 90000, "context": 131072, "time_limit": 2400},
+  "quality": {"lanes": 4, "context_per_lane": 24576, "long_context": 98304, "long_document_tokens": 55000},
+
+  "tune": {
+    "context": 131072,
+    "variants": [
+      [],
+      ["--n-cpu-moe", "6"],
+      ["--n-cpu-moe", "12", "--moe-cache-mib", "1024"],
+      ["--n-cpu-moe", "12", "--moe-cache-mib", "1024", "--spec-type", "draft-mtp", "--spec-draft-n-max", "2", "-ctkd", "q8_0", "-ctvd", "q8_0", "--spec-draft-n-ubatch", "32"]
+    ]
+  }
+}
