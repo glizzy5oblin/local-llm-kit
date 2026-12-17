@@ -52,22 +52,19 @@ The model list will age. To add a model, copy an entry in `bench/models.json`; t
 
 Results go into one report, `bench/results/REPORT.md`.
 
-## Example: eight models on a 12 GB card
+## Example: five models on a 12 GB card
 
-Measured on an RTX 3060 12 GB with 32 GB of RAM, before tuning:
+Measured on an RTX 3060 12 GB with 32 GB of RAM and 16 CPU threads, all with this version of the kit (llama.cpp b13171), before tuning. Two of the models moved part of themselves to RAM to fit (`--n-cpu-moe`). Writing and GPU memory are at the longest chat that passed.
 
-| Model | Agent: files right, time | Quality | Writing at 128K | GPU memory at 128K |
-| --- | --- | --- | --- | --- |
-| **Qwen4 35B IQ1_M** | 12 of 12, 5 min | 48/54 | 65 tokens/s | 11.6 GB |
-| Qwen4 35B IQ2_S | 12 of 12, 5 min | 47/54 | 59 tokens/s | 11.5 GB |
-| Inkling 2 Mini Q2_K_XL | 11 of 12, 33 min | 48/54 | 35 tokens/s | 11.5 GB |
-| Inkling 2 Mini IQ2_S | 12 of 12, 19 min | 47/54 | 36 tokens/s | 10.7 GB |
-| Ornith 1.5 9B Q6_K | 10 of 12, 4 min | 39/54 | 28 tokens/s | 9.0 GB |
-| MiniCPM5 15B Q4_K_M | 4 of 12, 32 min | 45/54 | 14 tokens/s | 10.6 GB |
-| Gemma 4 12B Q4_K_XL | 0 of 12, 10 min | 42/54 | 24 tokens/s | 8.6 GB |
-| Bonsai 2.5 27B | 6 of 12, 22 min | 45/54 | 15 tokens/s (at 112K) | 11.4 GB (at 112K) |
+| Model | Longest chat that passed | Agent: files right, time | Quality | Writing | GPU memory |
+| --- | --- | --- | --- | --- | --- |
+| **Qwen4 35B IQ1_M** | 128K | 12 of 12, 107 s | 48/54 | 64.0 tokens/s | 11.6 GB |
+| Qwen4 35B IQ2_XXS | 128K | 12 of 12, 113 s | 49/54 | 53.2 tokens/s | 11.2 GB |
+| Qwen4 35B IQ1_S | 128K | 12 of 12, 95 s | 43/54 | 65.3 tokens/s | 10.6 GB |
+| Inkling 2 Mini IQ2_XXS | 128K | 12 of 12, 345 s | 48/54 | 31.9 tokens/s | 10.8 GB |
+| Gemma 4 26B Q4_K_XL | 128K | 5 of 12, 183 s | 43/54 | 28.4 tokens/s | 11.2 GB |
 
-This table came from an earlier version of the tests. Its agent test used a full agent app, and its quality marking was slightly stricter, so don't compare its agent times or quality scores with the ones below or your own.
+The kit picked IQ2_XXS, one quality point ahead, but one point is within the variation between runs. IQ1_M is the one tuned below: it wrote 20% faster, fit on the card without moving any of itself to RAM, and won an earlier comparison of eight models. More compression isn't free: IQ1_S wrote fastest but solved only 2 of 10 coding tasks, against 6 for the other two.
 
 ### The winner, before and after tuning
 
@@ -91,6 +88,8 @@ The settings were `--n-cpu-moe 12 --moe-cache-mib 1024 --spec-type draft-mtp --s
 
 Each test ran once, and results vary between runs. One quality answer was re-marked after a mistake in the check was fixed, using the same rule for both. The full set of tests took 69 minutes for the two versions.
 
+The full results, including all 23 setups that were tried and the earlier comparison of eight models, are in [`examples/12gb-nvidia.md`](examples/12gb-nvidia.md).
+
 ## Example: eight models on an 8 GB card
 
 Measured on a different computer with an 8 GB NVIDIA card and 16 CPU threads, all with this version of the kit, before tuning. Every model moved part of itself to RAM to fit (`--n-cpu-moe` or `--n-cpu-ffn`). Writing and GPU memory are at the longest chat that passed.
@@ -106,7 +105,7 @@ Measured on a different computer with an 8 GB NVIDIA card and 16 CPU threads, al
 | Ornith 1.5 9B Q4_K_M | 96K | 12 of 12, 262 s | not run | 14.5 tokens/s | 6.3 GB |
 | Granite 4.2 8B Q4_K_M | 32K | out of memory | not run | 11.8 tokens/s | 7.0 GB |
 
-The same model won as on the 12 GB card. A small download isn't always the safer choice: Granite 4.2 8B is the smallest file here, but its chats use memory so fast that it couldn't open one longer than 32K.
+The same model was tuned on the 12 GB card. A small download isn't always the safer choice: Granite 4.2 8B is the smallest file here, but its chats use memory so fast that it couldn't open one longer than 32K.
 
 ### The winner, before and after tuning
 

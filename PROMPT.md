@@ -217,6 +217,8 @@ The winner, before and after tuning, measured later with the tests in this kit:
 
 Offloading alone was slower than the baseline, and drafting without the cache gained little. The combination is what paid off. It wrote 29 to 49% faster in one chat, but read more slowly, took slightly longer on the agent job and was slower with several chats at once. Weigh that against how I'll use the model: ask whether it will mostly read, mostly write or serve several chats.
 
+Drafting didn't fit at all until experts were moved to RAM. Moving more experts with a bigger cache didn't write faster, but read more slowly. Full results are in `examples/12gb-nvidia.md`.
+
 ### 8 GB card
 
 - **Hardware:** 8 GB NVIDIA card, 16 CPU threads, Linux. All tests were run with this kit.
