@@ -129,7 +129,7 @@ Edit `variants` in the config's `tune` section, then run `python3 bench.py tune 
 | Low on RAM | Avoid offloading, and watch for swapping |
 | CPU only | Different thread counts (`-t`) |
 
-Test combinations as well as single changes. Sweep the number of layers moved, the cache size and the number of drafted tokens.
+Test combinations as well as single changes. Sweep the number of layers moved, the cache size and the number of drafted tokens. When you move more layers, grow the cache with them: too small a cache can make writing slower than before. Judge drafting on all three kinds of writing, not only the best one: it can speed up rewriting a lot while slowing new code and planning.
 
 Then add the best settings to the config as a new model entry, such as `NAME-tuned`, and run `python3 bench.py all --models NAME-tuned`. This shows whether tuning hurt anything, and whether the settings survive a full chat. A setup that nearly fills memory can start normally and crash on the first message. If that happens, free up more memory.
 
@@ -179,9 +179,11 @@ Merge these into the existing sections instead of adding duplicates. Finish with
 - Opening a long chat from scratch can take minutes. Later messages are usually quick, because only new text is read.
 - Keep the server on 127.0.0.1. To reach it from other devices, use a private network such as Tailscale. Never expose the port to the internet.
 
-## One worked example
+## Two worked examples
 
-This shows what tuning can achieve. It is not a target or a set of values to copy.
+These show what tuning can achieve. They are not targets or sets of values to copy. The same model won on both computers, but the best settings were different.
+
+### 12 GB card
 
 - **Hardware:** 12 GB NVIDIA RTX 3060, 8-core CPU, 32 GB RAM, Linux, with the monitor on integrated graphics.
 - **Choice:** llama.cpp b13171 (CUDA) with Qwen4 35B A3B, an MoE model, at UD-IQ1_M compression and 128K context. Despite the heavy compression, it won a test of eight options between 9B and 35B.
@@ -214,6 +216,24 @@ The winner, before and after tuning, measured later with the tests in this kit:
 | RAM, 128K chat | 1.6 GB | 11.2 GB, mostly reclaimable file cache |
 
 Offloading alone was slower than the baseline, and drafting without the cache gained little. The combination is what paid off. It wrote 29 to 49% faster in one chat, but read more slowly, took slightly longer on the agent job and was slower with several chats at once. Weigh that against how I'll use the model: ask whether it will mostly read, mostly write or serve several chats.
+
+### 8 GB card
+
+- **Hardware:** 8 GB NVIDIA card, 16 CPU threads, Linux. All tests were run with this kit.
+- **Choice:** Qwen4 35B A3B at UD-IQ1_M and 128K context again won, this time out of eight models between 8B and 35B. Every model moved part of itself to RAM to fit.
+- **Tuning:** 16 setups tried one change at a time, then combined. The winner was `-ub 1024 --n-cpu-moe 40 --moe-cache-mib 2560`: experts for all 40 layers in RAM, a 2.5 GiB expert cache on the GPU and a bigger micro-batch. No drafting.
+
+| | Untuned | Tuned |
+| --- | --- | --- |
+| Writing, 32K chat | 48.9 tokens/s | 51.2 tokens/s |
+| Writing, 128K chat | 44.4 tokens/s | 47.1 tokens/s |
+| Reading, 128K chat | 454 tokens/s | 787 tokens/s |
+| Agent job | 12 of 12 in 213 s | 12 of 12 in 134 s |
+| Quality | 49/54 | 46/54 |
+| 24 nearly full chats at once, all together | 20.2 tokens/s | 37.2 tokens/s |
+| GPU memory, 128K chat | 7,401 MiB | 7,019 MiB |
+
+MTP drafting sped up rewriting but usually slowed new code and planning. Its best average, 52.4 tokens/s, barely beat moving experts with a cache alone (52.2), and with `-ub 1024` it ran out of memory. Moving more experts to RAM made writing slower with a 512 MiB cache, but faster once the cache grew with it. The cache was stopped at 2.5 GiB instead of 3 GiB: 3 GiB wrote 1.6 tokens/s faster but left only about 0.6 GB of the card free. The quality drop was almost all in coding, and the untuned model's two runs failed different coding tasks, so it was most likely chance. Full results are in `examples/8gb-nvidia.md`.
 
 ## Finish with
 

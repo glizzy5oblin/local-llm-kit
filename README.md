@@ -91,6 +91,44 @@ The settings were `--n-cpu-moe 12 --moe-cache-mib 1024 --spec-type draft-mtp --s
 
 Each test ran once, and results vary between runs. One quality answer was re-marked after a mistake in the check was fixed, using the same rule for both. The full set of tests took 69 minutes for the two versions.
 
+## Example: eight models on an 8 GB card
+
+Measured on a different computer with an 8 GB NVIDIA card and 16 CPU threads, all with this version of the kit, before tuning. Every model moved part of itself to RAM to fit (`--n-cpu-moe` or `--n-cpu-ffn`). Writing and GPU memory are at the longest chat that passed.
+
+| Model | Longest chat that passed | Agent: files right, time | Quality | Writing | GPU memory |
+| --- | --- | --- | --- | --- | --- |
+| **Qwen4 35B IQ1_M** | 128K | 12 of 12, 213 s | 49/54 | 44.4 tokens/s | 7.2 GB |
+| Qwen4 35B IQ2_XXS | 128K | 12 of 12, 238 s | 46/54 | 40.9 tokens/s | 7.3 GB |
+| Inkling 2 Mini Q2_K_XL | 128K | 12 of 12, 529 s | 48/54 | 15.3 tokens/s | 6.9 GB |
+| Gemma 4 26B IQ2_M | 128K | 7 of 12, 446 s | 43/54 | 23.4 tokens/s | 6.9 GB |
+| gpt-oss 20B MXFP4 | 128K | 0 of 12, 206 s | 40/54 | 13.7 tokens/s | 7.2 GB |
+| MiniCPM5 15B Q4_K_M | 128K | 11 of 12, 447 s | not run | 8.6 tokens/s | 7.0 GB |
+| Ornith 1.5 9B Q4_K_M | 96K | 12 of 12, 262 s | not run | 14.5 tokens/s | 6.3 GB |
+| Granite 4.2 8B Q4_K_M | 32K | out of memory | not run | 11.8 tokens/s | 7.0 GB |
+
+The same model won as on the 12 GB card. A small download isn't always the safer choice: Granite 4.2 8B is the smallest file here, but its chats use memory so fast that it couldn't open one longer than 32K.
+
+### The winner, before and after tuning
+
+| | Untuned | Tuned |
+| --- | --- | --- |
+| Writing, 32K chat | 48.9 tokens/s | 51.2 tokens/s |
+| Writing, 128K chat | 44.4 tokens/s | 47.1 tokens/s |
+| Reading, 128K chat | 454 tokens/s | 787 tokens/s |
+| Wait to open a full 128K chat | 4 min 28 s | 2 min 35 s |
+| Agent job | 12 of 12 in 213 s | 12 of 12 in 134 s |
+| Quality | 49/54 | 46/54 |
+| Four short chats at once, all together | 62.3 tokens/s | 76.4 tokens/s |
+| 24 nearly full chats at once, all together | 20.2 tokens/s | 37.2 tokens/s |
+| GPU memory, 128K chat | 7,401 MiB | 7,019 MiB |
+| RAM, 128K chat | 10.9 GB | 11.0 GB |
+
+The settings were `-ub 1024 --n-cpu-moe 40 --moe-cache-mib 2560`. They read the prompt in bigger pieces, and move the experts of all 40 layers to RAM, with a larger cache for the busiest ones on the card. Every speed went up and GPU memory went down. The quality drop is almost all in coding (6/10 to 4/10). These settings don't change what the model writes, and the untuned model's two quality runs also failed different coding tasks, so it is most likely chance.
+
+**The best settings differed from the 12 GB card's.** Both moved experts to RAM with a cache on the card. There, MTP drafting was part of the winning mix, and reading got slower. Here, drafting sped up rewriting but usually slowed new code and planning, and with the bigger `-ub` it ran out of memory. Tune on your own computer instead of copying either set.
+
+The full results, including all 16 settings that were tried, are in [`examples/8gb-nvidia.md`](examples/8gb-nvidia.md).
+
 ## Run the tests yourself
 
 To choose the models yourself instead of using `start.py`, you need:
@@ -112,7 +150,7 @@ If it's interrupted, run the same command again and it carries on where it stopp
 
 | System | Status |
 | --- | --- |
-| Linux with an NVIDIA card | Every test was run here with a 35B model |
+| Linux with an NVIDIA card | Every test was run here with a 35B model, on 8 GB and 12 GB cards |
 | Linux, CPU only | This version's scripts were tried here with a very small model |
 | Windows | Passes its automatic tests with a fake model, but not yet tried with a real one. See below. |
 | AMD, Intel, Apple Silicon | Should work with the right llama.cpp build, but not yet tried with a real model |
@@ -149,6 +187,7 @@ GPU memory is read automatically on NVIDIA, on AMD under Linux, and on most card
 | `bench/agent.py` | The agent jobs |
 | `bench/sandbox.py` | Runs model-written code safely |
 | `tests/` | Tests for the kit itself, using a fake model server |
+| `examples/` | Full test reports from real computers |
 
 After changing the scripts, run `python3 -m unittest discover tests`. It takes a minute or two and needs no model or GPU.
 
