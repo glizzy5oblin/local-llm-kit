@@ -33,6 +33,8 @@ class Hardware(unittest.TestCase):
     def test_programs_on_the_card(self):
         with mock.patch.object(start, "run", return_value="/usr/bin/small, 100\nC:\\Games\\big.exe, 900\nhidden, [N/A]\n"), mock.patch.object(shutil, "which", return_value="x"):
             self.assertEqual(start.gpu_programs(), ["big.exe (900 MiB)", "small (100 MiB)"])
+        rows = "/opt/app-1.0/Chat --type=renderer --user-data-dir=/home/me/x, 104\nC:\\Program Files\\My-App - Beta\\my app.exe -x C:\\y, 90\n"
+        with mock.patch.object(shutil, "which", return_value="x"), mock.patch.object(start, "run", return_value=rows): self.assertEqual(start.gpu_programs(), ["Chat (104 MiB)", "my app.exe (90 MiB)"])
 
     def test_many_nvidia_cards(self):
         for name, total, cap, old in (("GeForce GTX 1050 Ti", 4096, 6.1, True), ("Tesla V100-SXM2-32GB", 32768, 7.0, True), ("GeForce GTX 1660", 6144, 7.5, False), ("GeForce RTX 4060 Laptop GPU", 8188, 8.9, False),
@@ -101,11 +103,34 @@ class Choosing(unittest.TestCase):
             self.assertEqual(len({e["name"] for e in plan}), len(plan))
 
     def test_two_versions_of_the_best(self): self.assertEqual([n for n, _ in self.names(computer([card(24576)]))][:2], ["big-q4_k_m", "big-q2_k"])
+    def test_second_version_may_be_a_near_miss(self):
+        """The second version runs without layers in RAM, even if the estimate is slightly over the limit. A memory error then moves layers."""
+        m, f = model("m", "a", {"Q3": 12, "Q2": 10.5, "Q1": 9}, moe=40); hw = computer([card(12288)]); over = start.need(m, f["Q2"], 131072)[0] - hw["gpu"]; self.assertTrue(0 < over < start.NEAR_MISS)
+        ctx, plan, _ = start.choose_models([(m, f), *MODELS[1:3]], hw, 4, 500 * GB); self.assertEqual([e["name"] for e in plan[:2]], ["m-q3", "m-q2"]); self.assertGreater(plan[0]["moved"], 0); self.assertEqual(plan[1]["moved"], 0)
+        n = start.next_step(dict(plan[1], retries=0, smaller=0), f, hw, ctx); self.assertEqual(n["quant"], "Q2"); self.assertLessEqual(n["gpu"], hw["gpu"])
+        with mock.patch.object(start, "NEAR_MISS", over - 1): self.assertEqual(start.choose_models([(m, f), *MODELS[1:3]], hw, 4, 500 * GB)[1][1]["name"], "m-q1")
+
+    def test_tight_fit_on_a_busy_12_gb_card(self):
+        """Qwen4 IQ1_M ran well on an RTX 3060, but is estimated at 701 MiB over the limit when the card is busy and 512 MiB is assumed to stay in use."""
+        m = next(m for m in start.catalog() if m["name"] == "qwen4-35b"); f = {q: [(q, w * start.MIB, q), ("table", GB, "table")] for q, w in (("UD-IQ2_XXS", 11326), ("UD-IQ1_M", 10324), ("UD-IQ1_S", 9300))}
+        hw = computer([card(12288, 512)]); self.assertEqual(start.need(m, f["UD-IQ1_M"], 131072)[0] - hw["gpu"], 701)
+        self.assertEqual(start.second_version(m, f, start.options(m, f, hw, 131072), hw, 131072), ("UD-IQ1_M", 0))
+
     def test_layers_move_to_ram(self): self.assertGreater(dict(self.names(computer([card(12288)])))["big-q2_k"], 0)
     def test_layers_stay_when_moving_them_is_useless(self):
         m, f = MODELS[0]; m = dict(m, keep_on_gpu=True); hw = computer([card(12288)]); self.assertEqual(start.options(m, f, hw, 32768), [("Q1", 0)])
         self.assertIsNone(start.next_step(dict(start.entry(m, f, "Q1", 0, 32768, hw["gpu"]), retries=0, smaller=0), f, hw, 32768))
     def test_disk_limit(self): self.assertLessEqual(start.download_size(start.choose_models(MODELS, computer([card(24576)]), 4, 10 * GB)[1]), 10 * GB)
+    def test_files_already_here_need_no_space(self):
+        hw = computer([card(24576)]); pick = lambda disk, have=None: start.choose_models(MODELS, hw, 4, disk, have)[1]; ideal = pick(500 * GB); have = {sha: size for e in ideal for _, size, sha in e["files"]}
+        self.assertNotEqual([e["name"] for e in pick(GB)], [e["name"] for e in ideal]); self.assertEqual([e["name"] for e in pick(GB, have)], [e["name"] for e in ideal]); self.assertEqual(start.download_size(ideal, have), 0)
+        self.assertEqual(start.download_size([dict(files=[("a", 10, "x"), ("b", 5, "y")])], {"x": 4, "y": 9}), 6)   # an unfinished file only needs the rest
+
+    def test_says_what_the_disk_left_out(self):
+        hw = computer([card(24576)]); ideal = start.choose_models(MODELS, hw, 4, 500 * GB)[1]; plan = start.choose_models(MODELS, hw, 4, 10 * GB)[1]; t = start.disk_note(plan, ideal, 10 * GB)
+        for e in ideal: self.assertEqual(e["name"] in t.partition(" Chosen instead")[0], e["name"] not in [x["name"] for x in plan])
+        more = int(re.search(r"about (\d+) GB more", t)[1]); self.assertEqual([e["name"] for e in start.choose_models(MODELS, hw, 4, (10 + more) * GB)[1]], [e["name"] for e in ideal]); self.assertIsNone(start.disk_note(ideal, ideal, 500 * GB))
+
     def test_count(self): self.assertEqual(len(self.names(computer([card(24576)]), 1)), 1)
     def test_cpu(self):
         hw = computer(free=8000); ctx, plan, _ = start.choose_models(MODELS, hw, 4, 500 * GB); self.assertLessEqual(ctx, 32768); self.assertNotIn("small-q8_0", [e["name"] for e in plan])
@@ -136,6 +161,12 @@ class Files(unittest.TestCase):
         tree = [f("UD-Q4/m-UD-Q4-00001-of-00002.gguf"), f("UD-Q4/m-UD-Q4-00002-of-00002.gguf"), f("UD-Q3/m-UD-Q3-00001-of-00002.gguf"), f("MTP/mtp-m-Q8_0.gguf"), f("m-Q8_0.gguf"), {"path": "README.md", "size": 1}]
         with mock.patch.object(start, "fetch", return_value=tree): r = start.model_files(dict(repo="x/m", quants=["Q8_0", "UD-Q4", "UD-Q3", "Q2_K"]))
         self.assertEqual({q: [p for p, *_ in v] for q, v in r.items()}, {"Q8_0": ["m-Q8_0.gguf"], "UD-Q4": [tree[0]["path"], tree[1]["path"]]})   # UD-Q3 is incomplete
+
+    def test_files_on_the_disk(self):
+        e = dict(model=dict(repo="x/m"), files=[("Q4/a.gguf", 10, "a"), ("Q4/b.gguf", 10, "b"), ("Q4/c.gguf", 10, "c")]); d = os.path.join(self.dir, "models", "x--m", "Q4"); os.makedirs(d)
+        for n, size in (("a.gguf", 10), ("b.gguf.part", 4)):
+            with open(os.path.join(d, n), "wb") as f: f.write(b"x" * size)
+        self.assertEqual(start.on_disk([e], self.dir), {"a": 10, "b": 4})
 
     def test_download_resumes_and_checks(self):
         data = os.urandom(3_000_000); sha = hashlib.sha256(data).hexdigest(); ranges = []
@@ -168,6 +199,18 @@ class Problems(unittest.TestCase):
             with open(p, "w") as f: f.write(text)
             with mock.patch.object(start.bench, "LOG", p): self.assertEqual(bool(re.search(start.MEMORY_ERROR, "did not start: " + start.bench.log_error(), re.I)), memory, text)
 
+    def test_missing_sandbox_is_noticed(self):
+        def check(system, found, works):
+            with mock.patch.object(shutil, "which", lambda t: t if t in found else None), mock.patch.object(start.sandbox, "_run", lambda *a: (works, "")), mock.patch.object(start.subprocess, "run", return_value=mock.Mock(returncode=0 if works else 1)): return start.sandbox_problem(system)
+        self.assertIn("install Docker Desktop", check("win", [], False)); self.assertIn("bwrap", check("linux", [], False)); self.assertIn("docker is installed but not working", check("win", ["docker"], False)); self.assertIn("one of them", check("linux", ["bwrap", "podman"], False))
+        for t in ("bwrap", "docker", "podman"): self.assertIsNone(check("linux", [t], True))
+
+    def test_waits_are_timed_with_a_fine_clock(self):
+        """time.time() can return the same value twice on Windows, which used to end in a division by zero."""
+        lines = [b'data: {"choices": [{"delta": {"content": "hi"}}]}\n', b'data: {"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 1}}\n']
+        with mock.patch.object(start.bench, "http", lambda *a: contextlib.nullcontext(lines)), mock.patch.object(start.bench.time, "time", lambda: 1000.0): r = start.bench.stream("x", 5)
+        self.assertGreater(r["first"], r["t0"])
+
 class WholeRun(unittest.TestCase):
     """Goes from detection to the recommendation with a fake server. The first model can't start, so a reserve has to step in."""
     def test_whole_run(self):
@@ -187,6 +230,7 @@ class WholeRun(unittest.TestCase):
             self.assertEqual(start.main(argv), 0, out.getvalue()); first = out.getvalue(); self.assertEqual(start.main(argv), 0)
         with open(os.path.join(b, "config.json")) as f: c = json.load(f)
         self.assertEqual(list(c["models"]), ["one-q4_k_m", "two-q4_k_m"]); self.assertIn("invalid argument", first); self.assertIn("Best model here: ", first); self.assertIn("--port 8080", first)
+        for t in (first, out.getvalue()[len(first):]): self.assertIn("Turn off automatic sleep", t)
         self.assertIn("Continuing with the models chosen earlier", out.getvalue()[len(first):]); self.assertTrue(os.path.exists(os.path.join(b, "results", "REPORT.md")))
 
     def test_busy_card(self):

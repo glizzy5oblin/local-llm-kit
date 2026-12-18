@@ -1,6 +1,8 @@
 # your own settings and results
 bench/config.json
 bench/results/
+bench/results-*/
+bench/config.2*.json
 
 __pycache__/
 *.pyc

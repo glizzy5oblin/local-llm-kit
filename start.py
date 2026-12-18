@@ -7,16 +7,17 @@ Python 3.10+, no packages needed. It shows its plan and asks before downloading 
 
 If it is interrupted, run the same command again: it carries on where it stopped. Use --new to choose models again.
 """
-import argparse, ctypes, glob, hashlib, json, os, platform, re, shutil, socket, subprocess, sys, tarfile, time, urllib.error, urllib.request, zipfile
+import argparse, ctypes, glob, hashlib, json, math, os, platform, re, shutil, socket, subprocess, sys, tarfile, time, urllib.error, urllib.request, zipfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__)); BENCH = os.path.join(ROOT, "bench"); sys.path.insert(0, BENCH)
-import bench, tasks_tools
+import bench, sandbox, tasks_tools
 
 MIB = 2**20
 HF = "https://huggingface.co"; RELEASES = "https://api.github.com/repos/ggml-org/llama.cpp/releases"
 MIN_BUILD = 13171                               # older llama.cpp builds write about half as fast in long Qwen4 chats on NVIDIA cards
 CONTEXTS = [131072, 65536, 32768, 16384, 8192]
 OVERHEAD = 550                                  # MiB a GPU backend uses for itself. Measured with CUDA on an RTX 3060: 450 to 775
+NEAR_MISS = 800                                 # MiB over the limit that is still worth trying: the 300 kept free, 400 that need() overestimated for Qwen4 on an RTX 3060, and 100 because the memory the desktop uses varies
 MEMORY_ERROR = r"out of memory|unable to allocate|failed to allocate|alloc|doesn't fit|server crashed|not ready in time"
 
 # ---------- hardware ----------
@@ -105,7 +106,8 @@ def busy_cards(hw):
 def gpu_programs():
     """Programs using NVIDIA memory, largest first, such as "llama-server (11554 MiB)"."""
     rows = [[x.strip() for x in l.rsplit(",", 1)] for l in run("nvidia-smi", "--query-compute-apps=process_name,used_gpu_memory", "--format=csv,noheader,nounits").splitlines() if "," in l] if shutil.which("nvidia-smi") else []
-    return [n.replace("\\", "/").split("/")[-1] + f" ({m} MiB)" for n, m in sorted((r for r in rows if r[1].isdigit()), key=lambda r: -int(r[1]))]
+    name = lambda n: re.split(r"\s+--?\w", n)[0].replace("\\", "/").split("/")[-1]   # browsers and Electron apps report their whole command line
+    return [name(n) + f" ({m} MiB)" for n, m in sorted((r for r in rows if r[1].isdigit()), key=lambda r: -int(r[1]))]
 
 def choose_device(hw, gpu_gb=None):
     """Adds what the models will run on: vendor, usable GPU memory ("gpu", 0 for CPU only) and usable RAM ("cpu")."""
@@ -173,12 +175,19 @@ def entry(m, files, q, n, ctx, gpu):
     g, r = need(m, files[q], ctx, n, bool(gpu))
     return dict(model=m, quant=q, files=files[q], moved=n, gpu=g, ram=r, size=sum(s for _, s, _ in files[q]), name=f"{m['name']}-{q.lower()}")
 
-def download_size(plan, have=()):
-    """Bytes to download. Files that several versions share are counted once."""
-    return sum({sha: s for e in plan for _, s, sha in e["files"] if sha not in have}.values())
+def download_size(plan, have=None):
+    """Bytes to download. Files that several versions share are counted once. have: {checksum: bytes already here}."""
+    return sum({sha: max(0, s - (have or {}).get(sha, 0)) for e in plan for _, s, sha in e["files"]}.values())
 
-def choose_models(models, hw, count, disk):
-    """Returns (context, plan, reserves). models: [(catalog entry, {quant: files})]; disk: bytes that may be used."""
+def second_version(m, files, o, hw, ctx):
+    """Another compression level of the model whose best options are `o`, as (quant, layers moved to RAM), or None."""
+    q0, n0 = o[0]
+    if not n0: return next((x for x in o if x[0] != q0), None)
+    # The first one keeps layers in RAM, so compare it with the least compressed one that may run without that. If it doesn't fit after all, next_step() moves layers.
+    return next(((q, 0) for q in files if q != q0 and need(m, files[q], ctx)[0] <= hw["gpu"] + NEAR_MISS), None)
+
+def choose_models(models, hw, count, disk, have=None):
+    """Returns (context, plan, reserves). models: [(catalog entry, {quant: files})]; disk: bytes that may be used; have: see download_size."""
     ladder = CONTEXTS if hw["gpu"] else [c for c in CONTEXTS if c <= (32768 if hw["threads"] >= 16 else 16384)]; best = None
     for ctx in ladder:   # the longest context that gives a real choice
         opts = [(m, f, o) for m, f in models if (o := options(m, f, hw, ctx))]
@@ -189,16 +198,22 @@ def choose_models(models, hw, count, disk):
     for m, f, o in opts:
         e = entry(m, f, *o[0], ctx, hw["gpu"])
         if m["family"] in families or len(plan) >= count: left.append(e)
-        elif download_size(plan + [e]) <= disk: plan.append(e); families.add(m["family"])
+        elif download_size(plan + [e], have) <= disk: plan.append(e); families.add(m["family"])
     if plan and count >= 4:   # a second compression level of the most promising model
-        m, f, o = next(x for x in opts if x[0] is plan[0]["model"]); q0, n0 = o[0]
-        other = next((x for x in o if x[0] != q0 and (x[1] == 0 if n0 else True)), None)
+        m, f, o = next(x for x in opts if x[0] is plan[0]["model"]); other = second_version(m, f, o, hw, ctx)
         if other:
             e = entry(m, f, *other, ctx, hw["gpu"]); keep = plan[:count - 1]
-            if download_size(keep + [e]) <= disk: left = plan[count - 1:] + left; plan = [keep[0], e, *keep[1:]]
+            if download_size(keep + [e], have) <= disk: left = plan[count - 1:] + left; plan = [keep[0], e, *keep[1:]]
     for e in list(left):
-        if len(plan) < count and download_size(plan + [e]) <= disk: plan.append(e); left.remove(e)
+        if len(plan) < count and download_size(plan + [e], have) <= disk: plan.append(e); left.remove(e)
     return ctx, plan, left
+
+def disk_note(plan, ideal, disk, have=None):
+    """Says which models of the `ideal` plan are missing from `plan` because the disk is too full, or None."""
+    out = [e["name"] for e in ideal if e["name"] not in {x["name"] for x in plan}]
+    if not out: return None
+    instead = [e["name"] for e in plan if e["name"] not in {x["name"] for x in ideal}]; more = max(1, math.ceil((download_size(ideal, have) - disk) / 1e9))
+    return f"Left out because the disk is too full: {', '.join(out)}." + (f" Chosen instead: {', '.join(instead)}." if instead else "") + f" To test what was left out, free about {more} GB more or use --folder with a folder on another drive."
 
 # ---------- downloads ----------
 def sha256(path):
@@ -386,13 +401,14 @@ def hours(c, r):
     reads = sum(c["contexts"]) + lanes + a["job_tokens"] + q["long_document_tokens"]; writes = 54 * 1500 + 5000 + sum(n * 384 for n, *_ in c["lanes"])
     return (reads / max(r["read"], .1) + writes / max(r["write"], .1)) / 3600
 
+def where(e, p, folder): return os.path.join(folder, "models", e["model"]["repo"].replace("/", "--"), *p.split("/"))
+
 def get_model(e, folder):
-    where = lambda x, p: os.path.join(folder, "models", x["model"]["repo"].replace("/", "--"), *p.split("/"))
     for p, size, sha in e["files"]:
-        same = glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.dirname(where(e, p)))), "**", "*.gguf"), recursive=True) if e["model"].get("table_shard") else []
+        same = glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.dirname(where(e, p, folder)))), "**", "*.gguf"), recursive=True) if e["model"].get("table_shard") else []
         same = [s for s in same if os.path.getsize(s) == size and SHAS.get(s) == sha]
-        download(f"{HF}/{e['model']['repo']}/resolve/main/{p}", where(e, p), size, sha, same); SHAS[where(e, p)] = sha
-    return where(e, e["files"][0][0])
+        download(f"{HF}/{e['model']['repo']}/resolve/main/{p}", where(e, p, folder), size, sha, same); SHAS[where(e, p, folder)] = sha
+    return where(e, e["files"][0][0], folder)
 SHAS = {}
 
 def try_all(plan, reserves, files, hw, ctx, c, folder, config, engine):
@@ -403,7 +419,8 @@ def try_all(plan, reserves, files, hw, ctx, c, folder, config, engine):
         if (name, e["moved"]) in seen or name in good: continue
         seen.add((name, e["moved"])); moved = f", {e['moved']} layers' experts in RAM" if e["moved"] else ""
         print(f"== Trying {name}{moved}", flush=True)
-        if download_size([e], {s for p, s in SHAS.items() if os.path.exists(p)}) > shutil.disk_usage(folder).free - 2e9 + partial(e, folder):
+        have = dict(on_disk([e], folder), **{s: os.path.getsize(p) for p, s in SHAS.items() if os.path.exists(p)})
+        if download_size([e], have) > shutil.disk_usage(folder).free - 2e9:
             print("   skipped: not enough disk space"); continue
         try: path = get_model(e, folder)
         except RuntimeError as x: print("   skipped:", x); continue
@@ -427,10 +444,14 @@ def try_all(plan, reserves, files, hw, ctx, c, folder, config, engine):
     if good: write_config(c, config)
     return c["tried"]
 
-def partial(e, folder):
-    """Bytes of this model that are already on the disk."""
-    d = os.path.join(folder, "models", e["model"]["repo"].replace("/", "--"))
-    return sum(os.path.getsize(p) for f, *_ in e["files"] for p in (os.path.join(d, *f.split("/")), os.path.join(d, *f.split("/")) + ".part") if os.path.exists(p))
+def on_disk(entries, folder):
+    """{checksum: bytes} for the files of these models that are already here, finished or not."""
+    have = {}
+    for e in entries:
+        for f, _, sha in e["files"]:
+            p = where(e, f, folder); p = p if os.path.exists(p) else p + ".part"
+            if os.path.exists(p): have[sha] = max(have.get(sha, 0), os.path.getsize(p))
+    return have
 
 # ---------- the result ----------
 def recommend(c):
@@ -462,13 +483,30 @@ def show_hardware(hw):
     if hw["gpu"]: print(f"Models will run on the graphics card, using up to {hw['gpu'] / 1024:.1f} GB of its memory.")
     else: print(f"Models will run on the CPU, using up to {hw['cpu'] / 1024:.1f} GB of RAM. This is much slower than a graphics card." + (" If you have a suitable card, give its memory with --gpu-memory." if hw["gpus"] else ""))
 
-def show_plan(ctx, plan, folder, fallback):
+def show_plan(ctx, plan, folder, fallback, have=None, gpu=0):
     print(f"\nPlan: try {len(plan)} model{'s' * (len(plan) != 1)} with chats of up to {ctx} tokens\n")
     for e in plan:
         where = f"{e['gpu'] / 1024:.1f} GB" + (f", plus {e['ram'] / 1024:.1f} GB RAM" if e["ram"] else "")
-        print(f"  {e['name']:34} {e['size'] / 1e9:6.1f} GB download   needs about {where}")
-    print(f"\nTo download: at most {download_size(plan) / 1e9:.1f} GB of models plus llama.cpp, from Hugging Face and GitHub, into {folder}")
+        tight = "   (a tight fit: if it fails, some of it moves to RAM)" if gpu and e["gpu"] > gpu else ""
+        print(f"  {e['name']:34} {e['size'] / 1e9:6.1f} GB {'download    ' if download_size([e], have) else 'already here'}   needs about {where}{tight}")
+    print(f"\nTo download: at most {download_size(plan, have) / 1e9:.1f} GB of models plus llama.cpp, from Hugging Face and GitHub, into {folder}")
     if fallback: print("If a model doesn't work, a smaller version or another model is downloaded instead, as long as there is disk space.")
+
+def sandbox_problem(system):
+    """Why the coding tasks would be skipped, or None. Quick, and downloads nothing: bench.py check does the full test later."""
+    found = [t for t in ("bwrap", "docker", "podman") if shutil.which(t)]
+    for t in found:
+        try:
+            if sandbox._run(t, "print('ok')", 20)[0] if t == "bwrap" else not subprocess.run([t, "info"], capture_output=True, timeout=30).returncode: return None
+        except (OSError, subprocess.TimeoutExpired): pass
+    if found: return f"{' and '.join(found)} {'is' if len(found) == 1 else 'are'} installed but not working. To include them, start or repair {'it' if len(found) == 1 else 'one of them'} first."
+    return "there is no sandbox to run model-written code in. To include them, " + ("install bubblewrap (bwrap), Docker or Podman first." if system == "linux" else "install Docker Desktop or Podman and start it first.")
+
+def before_testing(system):
+    """Things to put right before leaving the computer alone for hours."""
+    bad = sandbox_problem(system)
+    if bad: print("Note: the coding tasks will be skipped, because " + bad)
+    print("Note: the tests take hours. Turn off automatic sleep until they finish, and keep a laptop plugged in.")
 
 def ask(text, yes):
     if yes: return True
@@ -491,6 +529,7 @@ def main(argv=None):
         except ValueError: c = {}
     if c and c.get("made_by") == "start.py" and c.get("models") and not (a.new or a.plan):
         print("Continuing with the models chosen earlier:", ", ".join(c["models"]), "(use --new to choose again)")
+        if not a.try_only: before_testing({"Windows": "win", "Darwin": "macos"}.get(platform.system(), "linux"))
     else:
         hw = detect(); busy = busy_cards(hw) if a.gpu_memory is None else []
         for g in busy: g["in_use"] = g["total"] - g["free"]; g["free"] = g["total"] - min(512, g["total"] // 16)   # plan for an empty card
@@ -507,9 +546,13 @@ def main(argv=None):
         if not models: sys.exit(f"Could not read the model list from Hugging Face: {problem}")
         base = folder
         while not os.path.exists(base): base = os.path.dirname(base)
-        ctx, plan, reserves = choose_models(models, hw, a.count, shutil.disk_usage(base).free - 5e9)
+        disk = shutil.disk_usage(base).free - 5e9; have = on_disk([dict(model=m, files=x) for m, f in models for x in f.values()], folder)
+        ctx, plan, reserves = choose_models(models, hw, a.count, disk, have)
         if not plan: sys.exit("No model in bench/models.json fits the free memory and disk space. Close other programs or free up disk space, then try again.")
-        show_plan(ctx, plan, folder, bool(reserves))
+        show_plan(ctx, plan, folder, bool(reserves), have, hw["gpu"]); full = disk_note(plan, choose_models(models, hw, a.count, math.inf, have)[1], disk, have)
+        if full: print(full)
+        print()
+        if not a.try_only: before_testing(hw["os"])
         if hw["os"] == "win" and hw["vendor"] == "nvidia": print("First, in NVIDIA Control Panel, set 'CUDA - Sysmem Fallback Policy' to 'Prefer No Sysmem Fallback' (see README).")
         if a.plan: return 0
         if not ask("\nDownload these and start?", a.yes): return 1

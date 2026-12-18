@@ -132,7 +132,7 @@ def failure(e):
     return f"server crashed: {log_error()}" if SRV and SRV.poll() is not None else f"{type(e).__name__}: {e}"[:200]
 
 def stream(prompt, max_tokens, **k):
-    t0 = time.time(); first = last = None; text = ""; use = {}; fin = None
+    now = time.perf_counter; t0 = now(); first = last = None; text = ""; use = {}; fin = None   # time.time() can stand still for 16 ms on Windows
     with http("/v1/chat/completions", dict(model="local", stream=True, stream_options={"include_usage": True}, max_tokens=max_tokens,
               messages=[{"role": "user", "content": prompt}], **k)) as r:
         for l in r:
@@ -141,7 +141,7 @@ def stream(prompt, max_tokens, **k):
             if d.get("error"): raise RuntimeError(str(d["error"])[:200])
             for c in d.get("choices") or []:
                 fin = c.get("finish_reason") or fin; x = c.get("delta", {})
-                if x.get("content") or x.get("reasoning_content"): last = time.time(); first = first or last; text += x.get("content") or ""
+                if x.get("content") or x.get("reasoning_content"): last = now(); first = first or last; text += x.get("content") or ""
     if first is None or not use: raise RuntimeError("no text came back")
     return dict(t0=t0, first=first, last=last, text=text, read=use["prompt_tokens"], wrote=use["completion_tokens"], finish=fin,
                 write_tps=(use["completion_tokens"] - 1) / max(last - first, 1e-6))
