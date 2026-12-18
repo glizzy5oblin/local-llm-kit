@@ -23,7 +23,7 @@ Set up a local LLM server for use with an AI agent, choosing the engine, model a
 
 `python3 start.py --plan` does steps 1 to 3 without downloading anything: it detects the hardware and proposes models with their download sizes. Show me its plan, and check it against steps 1 to 3. Its model list, `bench/models.json`, may be out of date, so suggest newer models if there are better ones.
 
-If I approve the plan, `python3 start.py --yes` does steps 2 to 5: it installs llama.cpp, downloads and tries the models, writes `bench/config.json` and runs the tests. Run it in the background. Then carry on from "When it finishes" in step 5. If it gets something wrong here, follow the steps by hand instead.
+If I approve the plan, `python3 start.py --yes` does steps 2 to 6: it installs llama.cpp, downloads and tries the models, writes `bench/config.json`, runs the tests, repeats them for models that are close, and tunes the winner. The tuned version is saved in the config as `NAME-tuned`, unless tuning didn't help. Run it in the background. When it finishes, check its choice against "When it finishes" in step 5 and its settings against step 6, then carry on from the step after that. If it gets something wrong here, follow the steps by hand instead.
 
 ## Step 1: Inspect the hardware
 
@@ -202,63 +202,19 @@ Merge these into the existing sections instead of adding duplicates. Finish with
 - Opening a long chat from scratch can take minutes. Later messages are usually quick, because only new text is read.
 - Keep the server on 127.0.0.1. To reach it from other devices, use a private network such as Tailscale. Never expose the port to the internet.
 
-## Two worked examples
+## Lessons from earlier tests
 
-These show what tuning can achieve. They are not targets or sets of values to copy. The same model won on both computers, but the best settings were different.
+These come from three computers with NVIDIA cards, each tested with this kit. Use them to decide what to try, not as settings to copy: the best settings were different on every card.
 
-### 12 GB card
+- **On the 8 and 12 GB cards,** the best settings moved experts to RAM and kept the busiest ones in a cache on the card. Moving them with no cache, or one that was too small, was slower.
+- **On the 20 GB card,** everything fit, and the one setup tried with experts in RAM was much slower. A bigger micro-batch (`-ub 1024`) about doubled reading speed for one model.
+- **Drafting depends on the card.** On one it only fit, and only paid off, once experts were in RAM with a cache. On another it wasn't worth using. Two tokens ahead was usually best.
+- **Every gain can have a cost.** Settings that made one chat write faster sometimes made reading, the agent job or several chats at once slower. Ask me whether I'll mostly read, mostly write or serve several chats.
+- **Leave some GPU memory free.** The fastest setup isn't worth it if it nearly fills the card.
+- **A few quality points can be chance.** Rerun both versions before deciding that a setting hurt quality.
+- **Small files aren't always worse or safer.** A heavily compressed larger model beat less compressed smaller ones on two of the cards, and the smallest file on one of them used memory so fast that it couldn't open a chat longer than 32K.
 
-- **Hardware:** 12 GB NVIDIA RTX 3060, 8-core CPU, 32 GB RAM, Linux, with the monitor on integrated graphics.
-- **Choice:** llama.cpp b13171 (CUDA) with Qwen4 35B A3B, an MoE model, at UD-IQ1_M compression and 128K context. Despite the heavy compression, it won a test of eight options between 9B and 35B.
-- **Not directly comparable:** the agent results in the eight-model table came from a full agent app that shortens old messages as the chat grows. The `agent` test in this kit uses a simpler built-in agent, so expect different numbers.
-- **Tuning:** experts for 12 layers in RAM, a 1 GiB expert cache on the GPU, and MTP drafting 2 tokens ahead.
-
-| Model | Agent: files right, time | Quality | Writing at 128K | GPU memory at 128K |
-| --- | --- | --- | --- | --- |
-| Qwen4 35B IQ1_M | 12 of 12, 5 min | 48/54 | 65 tokens/s | 11.6 GB |
-| Qwen4 35B IQ2_S | 12 of 12, 5 min | 47/54 | 59 tokens/s | 11.5 GB |
-| Inkling 2 Mini Q2_K_XL | 11 of 12, 33 min | 48/54 | 35 tokens/s | 11.5 GB |
-| Inkling 2 Mini IQ2_S | 12 of 12, 19 min | 47/54 | 36 tokens/s | 10.7 GB |
-| Ornith 1.5 9B Q6_K | 10 of 12, 4 min | 39/54 | 28 tokens/s | 9.0 GB |
-| MiniCPM5 15B Q4_K_M | 4 of 12, 32 min | 45/54 | 14 tokens/s | 10.6 GB |
-| Gemma 4 12B Q4_K_XL | 0 of 12, 10 min | 42/54 | 24 tokens/s | 8.6 GB |
-| Bonsai 2.5 27B | 6 of 12, 22 min | 45/54 | 15 tokens/s (at 112K) | 11.4 GB (at 112K) |
-
-The winner, before and after tuning, measured later with the tests in this kit:
-
-| | Untuned | Tuned |
-| --- | --- | --- |
-| Writing, 32K chat | 72.5 tokens/s | 108.0 tokens/s |
-| Writing, 128K chat | 64.7 tokens/s | 83.5 tokens/s |
-| Reading, 128K chat | 1,063 tokens/s | 816 tokens/s |
-| Wait to open a full 128K chat | 1 min 55 s | 2 min 29 s |
-| Agent job | 12 of 12 in 98 s | 12 of 12 in 116 s |
-| Quality | 48/54 | 49/54 |
-| Four short chats at once, all together | 149.8 tokens/s | 124.2 tokens/s |
-| GPU memory, 128K chat | 11,858 MiB | 11,642 MiB |
-| RAM, 128K chat | 1.6 GB | 11.2 GB, mostly reclaimable file cache |
-
-Offloading alone was slower than the baseline, and drafting without the cache gained little. The combination is what paid off. It wrote 29 to 49% faster in one chat, but read more slowly, took slightly longer on the agent job and was slower with several chats at once. Weigh that against how I'll use the model: ask whether it will mostly read, mostly write or serve several chats.
-
-Drafting didn't fit at all until experts were moved to RAM. Moving more experts with a bigger cache didn't write faster, but read more slowly. Full results are in `examples/12gb-nvidia.md`.
-
-### 8 GB card
-
-- **Hardware:** 8 GB NVIDIA card, 16 CPU threads, Linux. All tests were run with this kit.
-- **Choice:** Qwen4 35B A3B at UD-IQ1_M and 128K context again won, this time out of eight models between 8B and 35B. Every model moved part of itself to RAM to fit.
-- **Tuning:** 16 setups tried one change at a time, then combined. The winner was `-ub 1024 --n-cpu-moe 40 --moe-cache-mib 2560`: experts for all 40 layers in RAM, a 2.5 GiB expert cache on the GPU and a bigger micro-batch. No drafting.
-
-| | Untuned | Tuned |
-| --- | --- | --- |
-| Writing, 32K chat | 48.9 tokens/s | 51.2 tokens/s |
-| Writing, 128K chat | 44.4 tokens/s | 47.1 tokens/s |
-| Reading, 128K chat | 454 tokens/s | 787 tokens/s |
-| Agent job | 12 of 12 in 213 s | 12 of 12 in 134 s |
-| Quality | 49/54 | 46/54 |
-| 24 nearly full chats at once, all together | 20.2 tokens/s | 37.2 tokens/s |
-| GPU memory, 128K chat | 7,401 MiB | 7,019 MiB |
-
-MTP drafting sped up rewriting but usually slowed new code and planning. Its best average, 52.4 tokens/s, barely beat moving experts with a cache alone (52.2), and with `-ub 1024` it ran out of memory. Moving more experts to RAM made writing slower with a 512 MiB cache, but faster once the cache grew with it. The cache was stopped at 2.5 GiB instead of 3 GiB: 3 GiB wrote 1.6 tokens/s faster but left only about 0.6 GB of the card free. The quality drop was almost all in coding, and the untuned model's two runs failed different coding tasks, so it was most likely chance. Full results are in `examples/8gb-nvidia.md`.
+The models, settings and full results are in `examples/`: `8gb-nvidia.md`, `12gb-nvidia.md` and `20gb-nvidia.md`. Open the one closest to this computer if you need details.
 
 ## Finish with
 

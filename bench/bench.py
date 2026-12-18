@@ -253,23 +253,24 @@ def test_quality(m):
 JOBS = {"new code": "Ignore the notes. Write a Python class for a thread-safe priority job queue with retries, and explain it.",
         "planning": "Ignore the notes. Plan a move of a small web shop to a new server in detailed steps, with risks.",
         "rewriting": "Ignore the notes. Rewrite this file with type hints and change nothing else:\n\n" + agent.fix_files()["mod1.py"]}
+def tune_one(m, v):
+    """Measures one set of extra options and saves the result."""
+    ctx = CFG["tune"]["context"]; s = " ".join(v) or "(baseline)"; err = start(m, "tune", 1, ctx, extra=v); w = {}; read = None
+    if not err:
+        with Peak() as p:
+            try:
+                head = "".join(notes(min(10000, ctx * .6)))
+                for name, j in JOBS.items():
+                    x = chat([{"role": "user", "content": head + "\n\n" + j}], max_tokens=min(700, ctx // 8))["timings"]
+                    w[name] = round(x["predicted_per_second"], 1); read = read or round(x["prompt_per_second"])   # later jobs reuse the notes
+            except Exception as e: err = failure(e)
+    if err: save(m, "tune", s, error=err)
+    else: save(m, "tune", s, write_tps=round(statistics.mean(w.values()), 1), **w, read_tps=read, gpu_mib=p.gpu, ram_mib=p.ram, **p.note())
+    stop()
+
 def test_tune(m):
-    t = CFG["tune"]; ctx = t["context"]
-    for v in t["variants"]:
-        s = " ".join(v) or "(baseline)"
-        if not todo(m, "tune", s): continue
-        err = start(m, "tune", 1, ctx, extra=v); w = {}; read = None
-        if not err:
-            with Peak() as p:
-                try:
-                    head = "".join(notes(min(10000, ctx * .6)))
-                    for name, j in JOBS.items():
-                        x = chat([{"role": "user", "content": head + "\n\n" + j}], max_tokens=min(700, ctx // 8))["timings"]
-                        w[name] = round(x["predicted_per_second"], 1); read = read or round(x["prompt_per_second"])   # later jobs reuse the notes
-                except Exception as e: err = failure(e)
-        if err: save(m, "tune", s, error=err)
-        else: save(m, "tune", s, write_tps=round(statistics.mean(w.values()), 1), **w, read_tps=read, gpu_mib=p.gpu, ram_mib=p.ram, **p.note())
-        stop()
+    for v in CFG["tune"]["variants"]:
+        if todo(m, "tune", " ".join(v) or "(baseline)"): tune_one(m, v)
 
 # ---------- report ----------
 def shards(path):

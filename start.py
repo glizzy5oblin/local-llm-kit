@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Finds out what this computer can run, downloads several models that should suit it, tries each one and tests them.
+"""Finds out what this computer can run, downloads several models that should suit it, tests them and tunes the best one.
 Python 3.10+, no packages needed. It shows its plan and asks before downloading anything.
 
   python3 start.py            do everything
@@ -10,7 +10,7 @@ If it is interrupted, run the same command again: it carries on where it stopped
 import argparse, ctypes, glob, hashlib, json, math, os, platform, re, shutil, socket, subprocess, sys, tarfile, time, urllib.error, urllib.request, zipfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__)); BENCH = os.path.join(ROOT, "bench"); sys.path.insert(0, BENCH)
-import bench, sandbox, tasks_tools
+import bench, sandbox, tasks_tools, tuning
 
 MIB = 2**20
 HF = "https://huggingface.co"; RELEASES = "https://api.github.com/repos/ggml-org/llama.cpp/releases"
@@ -361,7 +361,8 @@ def settings(hw, ctx, server, libs):
         n = max(1, min(4, ctx * 3 // 4 // 24576))
         c["quality"] = dict(lanes=n, context_per_lane=min(ctx, 24576), long_context=ctx, long_document_tokens=max(4000, int(ctx * .42)))
     v = c["tune"]["variants"] if hw["gpu"] else [[], *(["-t", str(t)] for t in sorted({max(1, hw["threads"] // 2), hw["threads"]}))]
-    c["tune"] = dict(context=ctx, variants=v); return c
+    c["tune"] = dict(context=ctx, variants=v); used = bench.gpu_mib() if hw["gpu"] else None
+    c["gpu_limit_mib"] = used + hw["gpu"] if used is not None else None; return c   # for tuning: what other programs use now, plus what models may use
 
 def write_config(c, path):
     with open(path + ".new", "w", encoding="utf-8") as f: json.dump(c, f, indent=2)
@@ -401,6 +402,11 @@ def hours(c, r):
     reads = sum(c["contexts"]) + lanes + a["job_tokens"] + q["long_document_tokens"]; writes = 54 * 1500 + 5000 + sum(n * 384 for n, *_ in c["lanes"])
     return (reads / max(r["read"], .1) + writes / max(r["write"], .1)) / 3600
 
+def room_to_move(e, hw):
+    """What tuning needs to know about a mixture-of-experts model: how many layers' experts fit in RAM, and the size of one layer's."""
+    m = e["model"]; fits = [n for n in range(movable(m) + 1) if hw["gpu"] and hw["cpu"] and need(m, e["files"], 0, n)[1] <= hw["cpu"] - 2048]
+    return dict(movable_layers=max(fits), layer_mib=need(m, e["files"], 0, 1)[1]) if fits and max(fits) else {}
+
 def where(e, p, folder): return os.path.join(folder, "models", e["model"]["repo"].replace("/", "--"), *p.split("/"))
 
 def get_model(e, folder):
@@ -424,7 +430,7 @@ def try_all(plan, reserves, files, hw, ctx, c, folder, config, engine):
             print("   skipped: not enough disk space"); continue
         try: path = get_model(e, folder)
         except RuntimeError as x: print("   skipped:", x); continue
-        bench.CFG["models"][name] = dict(path=path, args=[*e["model"].get("args", []), *(["--n-cpu-moe", str(e["moved"])] if e["moved"] else [])])
+        bench.CFG["models"][name] = dict(path=path, args=[*e["model"].get("args", []), *(["--n-cpu-moe", str(e["moved"])] if e["moved"] else [])], **room_to_move(e, hw))
         err, r = try_model(name, ctx, bool(hw["gpu"]))
         if err and not good and not slow and not re.search(MEMORY_ERROR, err, re.I) and engine[2] is not None and hw["gpu"]:
             other = get_engine(hw, folder, engine[2] + 1)   # the first model failed for another reason, so suspect the build
@@ -454,25 +460,119 @@ def on_disk(entries, folder):
     return have
 
 # ---------- the result ----------
+def history():
+    """Every saved result, oldest first: {(model, test, setup): [results]}. A test that was repeated has several."""
+    d = {}; p = os.path.join(bench.OUT, "results.jsonl")
+    if os.path.exists(p):
+        with open(p, encoding="utf-8") as f:
+            for l in f: r = json.loads(l); d.setdefault((r["model"], r["test"], r["setup"]), []).append(r)
+    return d
+
+def summary(m):
+    """One model's results. Tests that ran more than once are averaged."""
+    H = history(); mean = lambda v: sum(v) / len(v) if v else 0
+    longs = {s: rs[-1] for (a, t, s), rs in H.items() if a == m and t == "long"}; good = [r for r in longs.values() if r.get("codes") == 3 and "can't be trusted" not in r.get("note", "")]
+    top = max(good, key=lambda r: r["setup"], default={}); agent = next((rs for (a, t, _), rs in reversed(list(H.items())) if a == m and t == "agent"), []); done = [r for r in agent if not r.get("error")]
+    scores = {s: [r["score"] for r in H.get((m, "quality", s), []) if r.get("score")] for s in ("short", "long")}; total = lambda i: sum(mean([sum(v[i] for v in x.values()) for x in xs]) for xs in scores.values())
+    return dict(name=m, context=top.get("setup", 0), right=mean([r["right"] for r in done]), fixed=mean([bool(r["bug_fixed"]) for r in done]), agent_s=mean([r["read_s"] for r in done]), quality=total(0), tasks=round(total(1)),
+                write=top.get("write_tps", 0), read=top.get("read_tps", 0), seconds=tuning.seconds(top.get("read_tps"), top.get("write_tps")), passed={r["setup"] for r in good},
+                runs=min(len(done), *map(len, scores.values())), quality_runs=min(map(len, scores.values())), error=next((r["error"] for r in [*longs.values(), *agent[-1:], *(H[m, "quality", s][-1] for s in scores if (m, "quality", s) in H)] if r.get("error")), None))
+
+def untuned(c): return [m for m, s in c["models"].items() if not s.get("tuned_from")]
+
 def recommend(c):
     """Best model first, using the order in PROMPT.md: codes found, agent job, quality, writing speed."""
-    R = bench.results(); rows = []
-    for m in c["models"]:
-        g = [r for (a, t, _), r in R.items() if a == m and t == "long" and r.get("codes") == 3 and "can't be trusted" not in r.get("note", "")]
-        top = max(g, key=lambda r: r["setup"], default={}); a = next((r for (x, t, _), r in R.items() if x == m and t == "agent"), {})
-        s = [v for (x, t, _), r in R.items() if x == m and t == "quality" for v in (r.get("score") or {}).values()]
-        rows.append(dict(name=m, context=top.get("setup", 0), right=a.get("right", 0), fixed=bool(a.get("bug_fixed")), quality=sum(x[0] for x in s), tasks=sum(x[1] for x in s), write=top.get("write_tps", 0)))
-    return sorted(rows, key=lambda r: (r["context"], r["right"] + r["fixed"], r["quality"], r["write"]), reverse=True)
+    return sorted(map(summary, untuned(c)), key=lambda r: (r["context"], r["right"] + r["fixed"], r["quality"], r["write"]), reverse=True)
+
+def close_to_best(rows):
+    """Models whose lead or lag on the best one is within normal variation, fastest first."""
+    w = rows[0]; return sorted((r for r in rows[1:] if r["context"] == w["context"] and abs(r["right"] - w["right"]) <= 1 and abs(r["quality"] - w["quality"]) <= 2), key=lambda r: r["seconds"])
+
+def run_bench(config, command, *models, redo=False):
+    cmd = [sys.executable, os.path.join(BENCH, "bench.py"), command, "--config", config, *(["--models", ",".join(models)] if models else []), *(["--redo"] if redo else [])]
+    if subprocess.run(cmd).returncode: sys.exit(f"bench.py {command} stopped. Fix the problem above, then run this again.")
+
+def pick(c, config):
+    """The model to tune. If two are close, both repeat the tests that vary, and the faster one wins if they are still close."""
+    rows = recommend(c); close = close_to_best(rows) if rows[0]["context"] else []
+    if not close: return rows[0]
+    pair = (rows[0]["name"], close[0]["name"]); print(f"\n{pair[0]} and {pair[1]} are close, so their agent and quality tests are repeated.", flush=True)
+    for m in pair:
+        if summary(m)["runs"] < 2:
+            for t in ("agent", "quality"): run_bench(config, t, m, redo=True)
+    rows = recommend(c); w = rows[0]; fast = next(iter(close_to_best(rows)), None)
+    return fast if fast and fast["seconds"] < w["seconds"] * .95 else w
+
+def find_settings(c, name):
+    """Measures speed settings for one model. Returns the ones worth using as [(options, measurements)], fastest first."""
+    since = c["tuning"]["since"]; m = c["models"][name]; old = {s: rs[-1] for (a, t, s), rs in history().items() if a == name and t == "tune" and rs[-1]["time"] >= since}
+    def measure(args):
+        setup = " ".join(args) or "(baseline)"; r = old.get(setup)
+        if not r: print(f"== {name}: tune {setup}", flush=True); bench.tune_one(name, args); r = bench.results()[name, "tune", setup]
+        err = r.get("error") or (r["note"] if "can't be trusted" in r.get("note", "") else None)
+        return dict(seconds=math.inf if err else tuning.seconds(r["read_tps"], *(r[j] for j in bench.JOBS)), gpu=r.get("gpu_mib"), error=err, memory=bool(err and re.search(MEMORY_ERROR, err, re.I)))
+    a = m["args"]; gpu = c["common_args"][c["common_args"].index("-ngl") + 1] != "0"
+    s = tuning.Search(measure, moved=int(a[a.index("--n-cpu-moe") + 1]) if "--n-cpu-moe" in a else 0, layers=m.get("movable_layers", 0), layer_mib=m.get("layer_mib", 0), mtp=tuning.has_mtp(bench.shards(m["path"])),
+                      limit=c.get("gpu_limit_mib"), threads=[] if gpu else [int(v[1]) for v in c["tune"]["variants"] if v[:1] == ["-t"]], gpu=gpu, context=c["tune"]["context"])
+    return s.run()
+
+def check_settings(c, config, name, args):
+    """Runs every test with the tuned settings. Returns (name of the tuned entry, why it can't be used or None)."""
+    T = c["tuning"]; new = next((n for n, a in T["checked"].items() if a == args), None)
+    if not new:   # a name with older results would skip its tests
+        used = {m for m, *_ in history()}; new = next(n for n in (f"{name}-tuned{i or ''}" for i in (None, *range(2, 999))) if n not in used and n not in c["models"])
+        T["checked"][new] = args; c["models"][new] = dict(c["models"][name], args=tuning.merge(c["models"][name]["args"], args), tuned_from=name); write_config(c, config); bench.CFG.update(c)
+    print(f"\nTesting {name} with {' '.join(args)}", flush=True); base = summary(name)
+    run_bench(config, "long", new); r = summary(new)   # the fullest chat first: it finds settings that only just fit
+    if r["error"] or base["passed"] - r["passed"]: return new, r["error"] or "it missed codes in a long chat that the untuned model found"
+    if slower(base, r): return new, "it isn't faster in a full chat"
+    run_bench(config, "all", new); r = summary(new)
+    if r["error"]: return new, r["error"]
+    if r["quality"] < base["quality"] - 2:
+        print("\nQuality is lower than before tuning, so both versions are tested again.", flush=True)
+        for m in (name, new):
+            if summary(m)["quality_runs"] < 2: run_bench(config, "quality", m, redo=True)
+        base, r = summary(name), summary(new)
+        if r["quality"] < base["quality"] - 2: return new, f"its quality is lower: {r['quality']:g} against {base['quality']:g}, averaged over {r['quality_runs']} runs"
+    return new, None
+
+def slower(base, tuned): return tuned["seconds"] >= base["seconds"]
+
+def tune(c, config):
+    """Picks the best model, finds faster settings for it and checks them with every test. What is finished is kept in the config, so it can be continued."""
+    T = c.setdefault("tuning", dict(since=time.strftime("%Y-%m-%d %H:%M:%S"), checked={}))
+    if not T.get("model"):
+        w = pick(c, config)
+        if not w["context"]: return
+        T["model"] = w["name"]; write_config(c, config)
+    if T.get("best"): return
+    name = T["model"]; print(f"\nLooking for faster settings for {name}. Each one takes a minute or more, and some will run out of memory. That is expected.\n", flush=True)
+    found = find_settings(c, name); limit = math.inf; T["best"] = name; left = 3
+    for args, r in found:
+        if not left: break
+        if (r["gpu"] or 0) >= limit: continue   # more memory than a setup that already ran out of it
+        left -= 1; best = T.pop("best"); new, bad = check_settings(c, config, name, args); T["best"] = best
+        if not bad: T["best"] = new; break
+        print(f"\nNot using these settings: {bad}", flush=True)
+        if re.search(MEMORY_ERROR, bad, re.I) and r["gpu"]: limit = r["gpu"]
+        elif "quality" in bad: break   # the other settings draft or move layers in much the same way
+    write_config(c, config); run_bench(config, "report")
 
 def show_result(c, config):
-    rows = recommend(c); w = rows[0]; q = subprocess.list2cmdline if os.name == "nt" else __import__("shlex").join
+    q = subprocess.list2cmdline if os.name == "nt" else __import__("shlex").join; T = c.get("tuning", {}); rows = recommend(c); w = next((r for r in rows if r["name"] == T.get("model")), rows[0])
     if not w["context"]: print("\nNo model found all the hidden codes, so none is recommended. See bench/results/REPORT.md."); return
-    print(f"\nBest model here: {w['name']}. It passed a {w['context']}-token chat at {w['write']} tokens per second, got {w['right']} agent files right and scored {w['quality']}/{w['tasks']}.")
-    if len(rows) > 1 and rows[1]["context"] == w["context"] and abs(rows[1]["right"] - w["right"]) <= 1 and abs(rows[1]["quality"] - w["quality"]) <= 2:
-        print(f"{rows[1]['name']} is close behind. Each test ran once, so compare them again with:\n  {q([sys.executable, os.path.join(BENCH, 'bench.py'), 'all', '--redo', '--models', w['name'] + ',' + rows[1]['name'], '--config', config])}")
-    m = c["models"][w["name"]]; args = [c["server"] if isinstance(c["server"], str) else c["server"][0], "-m", m["path"], *c["common_args"], "-ub", "256", *m["args"], "-np", "1", "-c", str(w["context"]), "--host", "127.0.0.1", "--port", "8080"]
+    print(f"\nBest model here: {w['name']}. It passed a {w['context']}-token chat at {w['write']} tokens per second, got {w['right']:g} agent files right and scored {w['quality']:g}/{w['tasks']}.")
+    best = T.get("best", w["name"])
+    if best != w["name"]:
+        t = summary(best); print(f"\nTuning helped, so use {best}:\n\n  {'':34}{'before':>10}{'after':>10}")
+        for label, k, f in ((f"Writing, {w['context'] // 1024}K chat (tokens/s)", "write", ".1f"), (f"Reading, {w['context'] // 1024}K chat (tokens/s)", "read", ".0f"), ("Agent job (s)", "agent_s", ".0f"), ("Quality", "quality", "g")): print(f"  {label:34}{w[k]:>10{f}}{t[k]:>10{f}}")
+        print("\nThe settings added: " + " ".join(T["checked"][best]))
+    elif T.get("best"): print("\nNo other settings were clearly better, so it is used as it is.")
+    elif close := close_to_best(rows):
+        print(f"{close[0]['name']} is close behind. Each test ran once, so compare them again with:\n  {q([sys.executable, os.path.join(BENCH, 'bench.py'), 'all', '--redo', '--models', w['name'] + ',' + close[0]['name'], '--config', config])}")
+    m = c["models"][best]; args = [c["server"] if isinstance(c["server"], str) else c["server"][0], "-m", m["path"], *c["common_args"], *([] if "-ub" in m["args"] else ["-ub", "256"]), *m["args"], "-np", "1", "-c", str(w["context"]), "--host", "127.0.0.1", "--port", "8080"]
     print("\nTo use it, run this and point your app at http://127.0.0.1:8080/v1:\n  " + q(args))
-    print(f"\nTo look for faster settings:\n  {q([sys.executable, os.path.join(BENCH, 'bench.py'), 'tune', '--models', w['name'], '--config', config])}")
+    if not T.get("best"): print("\nTo look for faster settings, run this again without --no-tune.")
 
 # ---------- main ----------
 def show_hardware(hw):
@@ -518,6 +618,7 @@ def main(argv=None):
     ap.add_argument("--plan", action="store_true", help="show the hardware and the plan, then stop"); ap.add_argument("--yes", action="store_true", help="don't ask before downloading")
     ap.add_argument("--new", action="store_true", help="choose models again instead of continuing"); ap.add_argument("--count", type=int, default=4, help="how many models to test (default 4)")
     ap.add_argument("--try-only", action="store_true", help="download and try the models, but don't run the long tests")
+    ap.add_argument("--no-tune", action="store_true", help="stop after comparing the models, without looking for faster settings")
     ap.add_argument("--folder", default="~/local-llm", help="where engines and models go (default ~/local-llm)")
     ap.add_argument("--gpu-memory", type=float, metavar="GB", help="usable GPU memory, if it's detected wrongly; 0 means use the CPU")
     ap.add_argument("--server", help="use this llama-server instead of downloading one"); a = ap.parse_args(argv)
@@ -528,7 +629,7 @@ def main(argv=None):
             with open(config, encoding="utf-8") as f: c = json.load(f)
         except ValueError: c = {}
     if c and c.get("made_by") == "start.py" and c.get("models") and not (a.new or a.plan):
-        print("Continuing with the models chosen earlier:", ", ".join(c["models"]), "(use --new to choose again)")
+        print("Continuing with the models chosen earlier:", ", ".join(untuned(c)), "(use --new to choose again)")
         if not a.try_only: before_testing({"Windows": "win", "Darwin": "macos"}.get(platform.system(), "linux"))
     else:
         hw = detect(); busy = busy_cards(hw) if a.gpu_memory is None else []
@@ -572,11 +673,11 @@ def main(argv=None):
         if not tried: sys.exit("None of the models worked. The logs in bench/results/logs say why.")
         print(f"\n{len(tried)} model{'s work' if len(tried) != 1 else ' works'} here. Settings are in bench/config.json.")
     if a.try_only: return 0
-    h = sum(hours(c, r) for r in c.get("tried", {}).values())
-    print(f"Testing them now. Very rough estimate: {max(1, round(h))} hour{'s' * (round(h) > 1)}. You can stop with Ctrl+C and run this again to carry on.\n", flush=True)
-    for command in ("check", "all"):
-        if subprocess.run([sys.executable, os.path.join(BENCH, "bench.py"), command, "--config", config]).returncode: sys.exit(f"bench.py {command} stopped. Fix the problem above, then run this again.")
-    bench.CFG.clear(); bench.CFG.update(c); show_result(c, config); return 0
+    each = [hours(c, r) for r in c.get("tried", {}).values()]; h = sum(each) + (0 if a.no_tune else max(each, default=0) + .5)   # tuning: up to 20 short tests, then every test once more
+    print(f"Testing them now{'' if a.no_tune else ', then tuning the best one'}. Very rough estimate: {max(1, round(h))} hour{'s' * (round(h) > 1)}. You can stop with Ctrl+C and run this again to carry on.\n", flush=True)
+    run_bench(config, "check"); run_bench(config, "all", *untuned(c)); bench.CFG.clear(); bench.CFG.update(c)
+    if not a.no_tune: tune(c, config)
+    show_result(c, config); return 0
 
 if __name__ == "__main__":
     try: sys.exit(main())

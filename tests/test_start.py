@@ -1,10 +1,10 @@
 """Tests start.py without a network, a GPU or a real model:  python3 -m unittest discover tests -v"""
-import contextlib, hashlib, io, json, os, re, shutil, sys, tarfile, tempfile, threading, unittest, zipfile
+import contextlib, hashlib, io, json, math, os, re, shutil, struct, sys, tarfile, tempfile, threading, unittest, zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, ROOT)
-import start
+import start, tuning
 
 GB = 10**9
 NAMES = [f"{p}b1-bin-ubuntu-cuda-{v}-x64.tar.gz" for p in ("llama-", "cudart-llama-") for v in ("12.8", "13.5")] + ["llama-b1-bin-ubuntu-x64.tar.gz", "llama-b1-bin-ubuntu-arm64.tar.gz",
@@ -211,6 +211,82 @@ class Problems(unittest.TestCase):
         with mock.patch.object(start.bench, "http", lambda *a: contextlib.nullcontext(lines)), mock.patch.object(start.bench.time, "time", lambda: 1000.0): r = start.bench.stream("x", 5)
         self.assertGreater(r["first"], r["t0"])
 
+def machine(total, gpu, write, read, layer=0, moved=0, layers=0, draft=1.3, used=150):
+    """A made-up computer whose speeds and memory follow the pattern measured on real cards. Returns (Search, list of tried options)."""
+    tried = []
+    def measure(args):
+        tried.append(args); o = dict(zip(args[::2], args[1::2])); n = int(o.get("--n-cpu-moe", moved)); c = int(o.get("--moe-cache-mib", 0)); ub = int(o.get("-ub", 256)); d = int(o.get("--spec-draft-n-max", 0))
+        mib = gpu - (n - moved) * layer + c + (1200 if d else 0) + (ub - 256) // 4; bad = dict(seconds=math.inf, gpu=None, error="out of memory", memory=True)
+        if used + mib > total: return bad
+        cost = lambda n, c: 1 + .02 * n * (1 - min(1, 2 * c / (n * layer)) ** .5 if n and layer else 0)   # a cache of half the experts catches nearly every use
+        w = write * cost(moved, 0) / cost(n, c) * ({1: .93, 2: 1, 3: .97}[d] * draft if d else 1)
+        r = read * min(2, (ub / 256) ** .5) * (1 - .008 * (n - moved)) * (.85 if d else 1)
+        return dict(seconds=tuning.seconds(r, w), gpu=used + mib, error=None, memory=False)
+    return tuning.Search(measure, moved=moved, layers=layers, layer_mib=layer, mtp=True, limit=total - 300), tried
+
+class Tuning(unittest.TestCase):
+    def best(self, s): found = s.run(); self.assertTrue(found); a = found[0][0]; return dict(zip(a[::2], a[1::2]))
+    def test_small_card(self):
+        """Layers are in RAM already, so a cache and bigger reads help."""
+        s, tried = machine(8192, 7500, 50, 460, layer=210, moved=28, layers=40); o = self.best(s)
+        self.assertGreaterEqual(int(o["-ub"]), 1024); self.assertGreaterEqual(int(o["--moe-cache-mib"]), 512); self.assertLessEqual(len(tried), 24)
+    def test_drafting_needs_room(self):
+        """On the 12 GB card drafting only fits once more layers are in RAM, and moving those without drafting looks worse."""
+        s, tried = machine(12288, 11500, 74, 1130, layer=210, moved=5, layers=40); o = self.best(s)
+        self.assertEqual(o["--spec-draft-n-max"], "2"); self.assertGreater(int(o["--n-cpu-moe"]), 5); self.assertGreater(int(o["--moe-cache-mib"]), 0); self.assertLessEqual(len(tried), 24)
+    def test_big_card(self):
+        """Everything fits, so no layers are moved."""
+        s, tried = machine(20480, 16000, 100, 1550, layer=400, layers=40); o = self.best(s); self.assertEqual(o["--spec-draft-n-max"], "2"); self.assertNotIn("--n-cpu-moe", o); self.assertGreaterEqual(int(o["-ub"]), 1024); self.assertLessEqual(len(tried), 12)
+    def test_dense_model(self):
+        s, tried = machine(12288, 11000, 40, 900); o = self.best(s); self.assertFalse({"--n-cpu-moe", "--moe-cache-mib"} & {x for t in tried for x in t}); self.assertIn("-ub", o)
+    def test_never_fills_the_card(self):
+        for used in (150, 1200):
+            for size in range(7000, 12000, 500):
+                s, _ = machine(12288, size, 70, 1000, layer=210, moved=5, layers=40, used=used)
+                for _, r in s.run(): self.assertLessEqual(r["gpu"], max(s.limit, used + size))
+    def test_nothing_helps(self):
+        same = lambda args: dict(seconds=.02, gpu=5000, error=None, memory=False); self.assertEqual(tuning.Search(same, mtp=True, limit=12000).run(), [])
+        self.assertEqual(tuning.Search(lambda a: dict(seconds=math.inf, gpu=None, error="broken", memory=False)).run(), [])
+    def test_options_replace_earlier_ones(self):
+        self.assertEqual(tuning.merge(["--min-p", "0", "--n-cpu-moe", "5"], ["-ub", "1024", "--n-cpu-moe", "12"]), ["--min-p", "0", "-ub", "1024", "--n-cpu-moe", "12"])
+    def test_reads_model_files(self):
+        s = lambda t: struct.pack("<Q", len(t)) + t.encode(); tensor = lambda n: s(n) + struct.pack("<I2QIQ", 2, 8, 8, 0, 0); d = tempfile.mkdtemp(prefix="kit-test-"); self.addCleanup(shutil.rmtree, d, True)
+        keys = s("a.name") + struct.pack("<I", 8) + s("x") + s("a.layers") + struct.pack("<II", 4, 3) + s("a.words") + struct.pack("<IIQ", 9, 8, 2) + s("one") + s("two") + s("a.numbers") + struct.pack("<IIQ3f", 9, 6, 3, 1, 2, 3)
+        for names, want in ((["blk.0.attn.weight", "blk.1.nextn.eh_proj.weight"], True), (["blk.0.attn.weight"], False)):
+            p = os.path.join(d, "m.gguf")
+            with open(p, "wb") as f: f.write(b"GGUF" + struct.pack("<IQQ", 3, len(names), 4) + keys + b"".join(map(tensor, names)))
+            self.assertEqual(tuning.has_mtp([p]), want)
+        open(p, "w").close(); self.assertFalse(tuning.has_mtp([p, p + "x"]))
+
+class CheckingSettings(unittest.TestCase):
+    """What happens after the search: tests of the tuned model, and the order of close models."""
+    ROW = dict(error=None, passed={1}, quality=46, quality_runs=1, seconds=1)
+    def check(self, *after):
+        """`after`: what the tuned model's results look like each time they are read."""
+        rows = list(after); ran = []; c = dict(models=dict(m=dict(path="x", args=["--min-p", "0"])), tuning=dict(checked={})); last = {}
+        def summary(m):
+            if m == "m": return dict(self.ROW, quality_runs=1 + ran.count(("quality", "m")))
+            if rows: last.update(dict(self.ROW, seconds=.8), **rows.pop(0))
+            return dict(last)
+        with mock.patch.multiple(start, summary=summary, history=dict, write_config=mock.Mock(), run_bench=lambda config, t, *m, redo=False: ran.append((t, *m))), mock.patch.dict(start.bench.CFG), contextlib.redirect_stdout(io.StringIO()):
+            new, bad = start.check_settings(c, "config", "m", ["-ub", "512"])
+        self.assertEqual((new, c["models"][new]["args"]), ("m-tuned", ["--min-p", "0", "-ub", "512"])); return bad, ran
+    def test_good(self): bad, ran = self.check({}); self.assertIsNone(bad); self.assertEqual(ran, [("long", "m-tuned"), ("all", "m-tuned")])
+    def test_crash(self): bad, ran = self.check(dict(error="server crashed: out of memory")); self.assertIn("crashed", bad); self.assertEqual(len(ran), 1)
+    def test_misses_codes(self): self.assertIn("missed codes", self.check(dict(passed=set()))[0])
+    def test_slower_in_a_full_chat(self): self.assertIn("isn't faster", self.check(dict(seconds=1.1))[0])
+    def test_lower_quality_is_tested_again(self):
+        low = dict(quality=40); bad, ran = self.check({}, low, low, low); self.assertIn("quality is lower", bad); self.assertEqual(ran[2:], [("quality", "m"), ("quality", "m-tuned")])
+        self.assertIsNone(self.check({}, low, low, dict(quality=45))[0])
+
+    def test_close_models(self):
+        row = lambda n, **k: dict(dict(name=n, context=9, right=12, fixed=1, quality=46, write=50, seconds=1, runs=1), **k); ran = []
+        def pick(*rows):
+            ran.clear()
+            with mock.patch.multiple(start, recommend=lambda c: list(rows), summary=lambda m: next(r for r in rows if r["name"] == m), run_bench=lambda config, t, m, redo: ran.append((t, m))), contextlib.redirect_stdout(io.StringIO()): return start.pick({}, "config")["name"]
+        self.assertEqual(pick(row("a"), row("b", quality=40)), "a"); self.assertEqual(ran, []); self.assertEqual(pick(row("a"), row("b", quality=45, seconds=.7)), "b"); self.assertEqual(ran, [(t, m) for m in "ab" for t in ("agent", "quality")])
+        self.assertEqual(pick(row("a", runs=2), row("b", quality=45, seconds=.99, runs=2)), "a"); self.assertEqual(ran, [])
+
 class WholeRun(unittest.TestCase):
     """Goes from detection to the recommendation with a fake server. The first model can't start, so a reserve has to step in."""
     def test_whole_run(self):
@@ -224,12 +300,17 @@ class WholeRun(unittest.TestCase):
         def small(*a):   # shorter tests
             c = real(*a); c.update(start_timeout=30, request_timeout=60); return c
         server = [sys.executable, os.path.join(ROOT, "tests", "fake_server.py")]
-        with mock.patch.object(shutil, "disk_usage", lambda p: mock.Mock(free=100 * GB)), mock.patch.multiple(start, BENCH=b, CONTEXTS=[16384], detect=lambda: dict(hw), catalog=lambda: [m for m, _ in models.values()], model_files=lambda m: models[m["name"]][1],
+        with mock.patch.object(shutil, "disk_usage", lambda p: mock.Mock(free=100 * GB)), mock.patch.multiple(start, slower=lambda *a: False, BENCH=b, CONTEXTS=[16384], detect=lambda: dict(hw), catalog=lambda: [m for m, _ in models.values()], model_files=lambda m: models[m["name"]][1],
                                  download=fake_download, get_engine=lambda *a: (server, "", 0), settings=small), mock.patch.object(start.bench, "OUT", os.path.join(b, "results")), contextlib.redirect_stdout(out):
             argv = ["--yes", "--count", "2", "--folder", os.path.join(d, "llm")]
             self.assertEqual(start.main(argv), 0, out.getvalue()); first = out.getvalue(); self.assertEqual(start.main(argv), 0)
         with open(os.path.join(b, "config.json")) as f: c = json.load(f)
-        self.assertEqual(list(c["models"]), ["one-q4_k_m", "two-q4_k_m"]); self.assertIn("invalid argument", first); self.assertIn("Best model here: ", first); self.assertIn("--port 8080", first)
+        T = c["tuning"]; self.assertIn(T["model"], ["one-q4_k_m", "two-q4_k_m"]); self.assertEqual(T["best"], T["model"] + "-tuned"); self.assertEqual(list(c["models"]), ["one-q4_k_m", "two-q4_k_m", T["best"]])
+        self.assertEqual(c["models"][T["best"]]["args"], ["-t", "4"]); self.assertIn("are close, so their agent and quality tests are repeated", first); self.assertIn(f"use {T['best']}", first); self.assertRegex(first, r"-t 4 .*--port 8080")
+        with open(os.path.join(b, "results", "results.jsonl")) as f: R = [(r["model"], r["test"], r["setup"]) for r in map(json.loads, f)]
+        runs = lambda m, t: sum(r[:2] == (m, t) for r in R); self.assertEqual([runs("one-q4_k_m", t) for t in ("long", "agent", "quality")], [2, 2, 4]); self.assertEqual([runs(T["best"], t) for t in ("long", "agent", "quality")], [2, 1, 2])
+        self.assertEqual(runs(T["model"], "tune"), 3)   # so running it again repeated nothing
+        self.assertIn("invalid argument", first); self.assertIn("Best model here: ", first); self.assertIn("--port 8080", first)
         for t in (first, out.getvalue()[len(first):]): self.assertIn("Turn off automatic sleep", t)
         self.assertIn("Continuing with the models chosen earlier", out.getvalue()[len(first):]); self.assertTrue(os.path.exists(os.path.join(b, "results", "REPORT.md")))
 

@@ -16,7 +16,7 @@ python3 start.py
 
 It shows what it found and which models it wants to try, and asks before downloading anything. To see the plan without starting, use `python3 start.py --plan`.
 
-**Or use a coding agent.** Start one that can run terminal commands in that folder and tell it: *Read PROMPT.md and follow it.* It can also tune the winner, run it as a service and connect your AI app.
+**Or use a coding agent.** Start one that can run terminal commands in that folder and tell it: *Read PROMPT.md and follow it.* It can also run the winner as a service and connect your AI app.
 
 **Set aside plenty of time and disk space.** Models are often 5 to 25 GB each, and testing takes from a few hours to a day. A shorter list is quicker.
 
@@ -26,13 +26,16 @@ It shows what it found and which models it wants to try, and asks before downloa
 2. **Picks up to four models** from `bench/models.json`, using file sizes read live from Hugging Face. It aims for the longest chat that still leaves a choice, different model families, and two compression levels of the most promising model.
 3. **Downloads llama.cpp** for your hardware, then the models, and verifies every checksum. If one llama.cpp build doesn't work, it tries the next suitable one.
 4. **Tries each model** with a long message and a tool call. If one runs out of memory, it moves more of the model to RAM, then tries a smaller version, then another model. Models that are too slow are set aside.
-5. **Tests the ones that work**, then names the best and shows the command to run it.
+5. **Tests the ones that work** and picks the best. If two are close, it repeats their agent and quality tests, and takes the faster one if they are still close.
+6. **Tunes the best one.** It tries bigger reading steps, moving experts to RAM with a cache on the card, and drafting (MTP), skipping what the model or computer can't use. Each step builds on the best settings so far.
+7. **Checks the tuned settings with every test.** If they crash, miss codes or lower the quality, it tries other settings or keeps the untuned model. Then it shows the speeds before and after, and the command to run the model.
 
 | Option | What it does |
 | --- | --- |
 | `--plan` | Only show the hardware and the plan |
 | `--count 6` | Test more or fewer models than four |
 | `--try-only` | Download and try the models, but skip the long tests |
+| `--no-tune` | Stop after comparing the models |
 | `--gpu-memory 12` | Set the usable GPU memory in GB if it's detected wrongly; `0` uses the CPU |
 | `--folder PATH` | Where models and engines go (default `~/local-llm`) |
 | `--server PATH` | Use your own llama-server |
@@ -209,10 +212,11 @@ GPU memory is read automatically on NVIDIA, on AMD under Linux, and on most card
 
 | Path | Contents |
 | --- | --- |
-| `start.py` | Detects the hardware, then picks, downloads, tries and tests models |
+| `start.py` | Detects the hardware, then picks, downloads, tries, tests and tunes models |
 | `bench/models.json` | The models it can pick from |
 | `PROMPT.md` | Instructions for a coding agent |
 | `bench/bench.py` | Runs the tests and writes the report |
+| `bench/tuning.py` | Looks for the fastest settings for `start.py` |
 | `bench/config.example.json` | Settings to copy and edit |
 | `bench/quality.py`, `bench/tasks_*.py` | The 54 quality tasks |
 | `bench/agent.py` | The agent jobs |
@@ -220,7 +224,7 @@ GPU memory is read automatically on NVIDIA, on AMD under Linux, and on most card
 | `tests/` | Tests for the kit itself, using a fake model server |
 | `examples/` | Full test reports from real computers |
 
-After changing the scripts, run `python3 -m unittest discover tests`. It takes a minute or two and needs no model or GPU.
+After changing the scripts, run `python3 -m unittest discover tests`. It takes a few minutes and needs no model or GPU.
 
 ## License
 
