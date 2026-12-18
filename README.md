@@ -128,6 +128,37 @@ The settings were `-ub 1024 --n-cpu-moe 40 --moe-cache-mib 2560`. They read the 
 
 The full results, including all 16 settings that were tried, are in [`examples/8gb-nvidia.md`](examples/8gb-nvidia.md).
 
+## Example: five models on a 20 GB card, on Windows
+
+Measured on an RTX A4500 20 GB in a Windows 11 cloud PC with 28 GB of RAM and 8 CPU threads (llama.cpp b13267), before tuning. Every model fit on the card at 128K. Writing and GPU memory are at 128K, the longest chat tested, which every model passed.
+
+| Model | Agent: files right, time | Quality, without coding | Writing | GPU memory |
+| --- | --- | --- | --- | --- |
+| **Qwen3.6 35B IQ3_S** | 12 of 12, 76 s | 40/44 | 43.7 tokens/s | 15.2 GB |
+| Qwen3.6 35B IQ4_NL | 12 of 12, 85 s | 37/44 | 44.6 tokens/s | 19.1 GB |
+| Qwen3.8 27B GSQ-RCO IQ3_S | 12 of 12, 222 s | 42/44 | 15.0 tokens/s | 16.8 GB |
+| Qwen3.5 27B IQ4_XS | 12 of 12, 173 s | 36/38, stopped early | 15.3 tokens/s | 19.3 GB |
+| Gemma 4 26B IQ4_NL | 9 of 12, 197 s | not run | 39.8 tokens/s | 15.8 GB |
+
+There was no Docker, so the 10 coding tasks were skipped. Don't compare these quality scores with the other cards' scores out of 54.
+
+### The two best, before and after tuning
+
+| | Qwen3.6 35B, untuned | Qwen3.6 35B, tuned | Qwen3.8 27B, untuned | Qwen3.8 27B, tuned |
+| --- | --- | --- | --- | --- |
+| Writing, 32K chat | 74.6 tokens/s | 128.4 tokens/s | 24.8 tokens/s | 40.2 tokens/s |
+| Writing, 128K chat | 43.7 tokens/s | 79.1 tokens/s | 15.0 tokens/s | 25.6 tokens/s |
+| Reading, 128K chat | 1,265 tokens/s | 1,657 tokens/s | 537 tokens/s | 507 tokens/s |
+| Agent job | 12 of 12 in 76 s | 12 of 12 in 58 s | 12 of 12 in 222 s | 12 of 12 in 200 s |
+| Quality, without coding | 40/44 | 36/44 | 42/44 | 43/44 |
+| GPU memory, 128K chat | 15,521 MiB | 17,968 MiB | 17,236 MiB | 18,907 MiB |
+
+The settings for both were `-ub 1024 --spec-type draft-mtp --spec-draft-n-max 2 -ctkd q8_0 -ctvd q8_0 --spec-draft-n-ubatch 32`. They read the prompt in bigger pieces and draft two tokens ahead. The tuned 35B also uses a different file, 15.3 GB instead of 13.7 GB, which includes the layer that drafting needs.
+
+Use the 35B for speed, or the 27B for quality if 26 to 40 tokens/s is enough. The 35B scored lower after tuning, but each version ran once, so the cause isn't known. With 16 or more chats at once, drafting didn't help: the 35B was faster with `-ub 1024` alone, and the 27B was faster untuned.
+
+The full results, including all 15 setups that were tried, are in [`examples/20gb-nvidia.md`](examples/20gb-nvidia.md).
+
 ## Run the tests yourself
 
 To choose the models yourself instead of using `start.py`, you need:
@@ -151,7 +182,8 @@ If it's interrupted, run the same command again and it carries on where it stopp
 | --- | --- |
 | Linux with an NVIDIA card | Every test was run here with a 35B model, on 8 GB and 12 GB cards |
 | Linux, CPU only | This version's scripts were tried here with a very small model |
-| Windows | Passes its automatic tests with a fake model, but not yet tried with a real one. See below. |
+| Windows with an NVIDIA card | Every test except the coding tasks was run with real models on a 20 GB card. See below. |
+| Windows, other hardware | Passes its automatic tests with a fake model, but not yet tried with a real one |
 | AMD, Intel, Apple Silicon | Should work with the right llama.cpp build, but not yet tried with a real model |
 
 `start.py` is newer. It has picked, downloaded and tried real models on Linux with an RTX 3060, and on Linux without a graphics card. Its detection and model choice are also tested with simulated cards from 4 to 96 GB. It hasn't yet been tried with a real AMD or Intel card, or with real models on Windows or a Mac.
