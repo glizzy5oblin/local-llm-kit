@@ -219,3 +219,13 @@ The models, settings and full results are in `examples/`: `8gb-nvidia.md`, `12gb
 ## Finish with
 
 A short summary: the hardware found, the engine and model chosen and why, the final command, the model comparison table, the tuned results next to the untuned ones, the abliterated comparison if you ran it, how to start and stop the server, what you changed and how to undo it, and anything you couldn't test.
+
+**Write a full report too.** Save it as `bench/results/FULL-REPORT.md`, laid out like the reports in `examples/`. Include:
+
+- The hardware and driver, the operating system, and the llama.cpp version and backend.
+- Each model's exact file and settings.
+- Why the winner won, every tuning setup tried and whether it was kept, and the untuned and tuned results for every test.
+- The abliterated comparison, if you ran it.
+- Any failures, warnings, odd results or tests you skipped.
+
+Copy every table from `REPORT.md` in full, and take the numbers from the results, not from memory. Leave out usernames, computer names, home folder paths, network addresses and keys. Show it to me, and ask before sharing it anywhere. If I agree, it can go to the kit's author as a GitHub issue.
