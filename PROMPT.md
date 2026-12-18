@@ -79,6 +79,8 @@ Show me the list with download sizes, why each is there, the total download and 
 5. From the `bench` folder, run `python3 bench.py check` and fix anything marked PROBLEM. Coding tasks need `bwrap` (Linux), Docker or Podman; without one they are skipped for every model.
 6. Start each model once and confirm that a normal reply and a tool call both work.
 
+**No GPU, or very slow?** Use `contexts` of 8K, 16K and, if it's quick enough, 32K. Shrink the agent job and quality sizes to match, and run one small `lanes` setup. Prefer mixture-of-experts models and small dense ones. Time one short chat first, estimate how long the full tests will take, and ask me before starting.
+
 ## Step 5: Test every model
 
 Close other programs that use the GPU, then run:
