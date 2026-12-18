@@ -13,7 +13,7 @@ Set up a local LLM server for use with an AI agent, choosing the engine, model a
 - Inspect first, read-only. Tell me what you found and what you plan to do before downloading anything.
 - Keep everything in one folder, such as `~/local-llm` (engines, models, bin, bench).
 - Ask before using admin rights, changing drivers or editing existing configs. Back up any config you edit.
-- Download only from official sources and verify published checksums.
+- Download only from official sources and verify published checksums. The one exception is the optional step 7.
 - Check every flag against `llama-server --help` for the build you install. Flags differ between versions and backends.
 - Read the scripts in `bench` before running them. They start the model server, send it chats and write only to `bench/results`. Code written by the models runs in a sandbox, or not at all.
 - Don't change a test partway through. If a setting has to change, change it for every model and rerun.
@@ -123,15 +123,38 @@ Edit `variants` in the config's `tune` section, then run `python3 bench.py tune 
 | Low on RAM | Avoid offloading, and watch for swapping |
 | CPU only | Different thread counts (`-t`) |
 
-Test combinations as well as single changes. Sweep the number of layers moved, the cache size and the number of drafted tokens.
+Test combinations as well as single changes. Sweep the number of layers moved, the cache size and the number of drafted tokens. When you move more layers, grow the cache with them: too small a cache can make writing slower than before. Judge drafting on all three kinds of writing, not only the best one: it can speed up rewriting a lot while slowing new code and planning.
 
 Then add the best settings to the config as a new model entry, such as `NAME-tuned`, and run `python3 bench.py all --models NAME-tuned`. This shows whether tuning hurt anything, and whether the settings survive a full chat. A setup that nearly fills memory can start normally and crash on the first message. If that happens, free up more memory.
 
-## Step 7: Make it a service
+## Step 7 (optional): Test an abliterated version
+
+An abliterated model has had its tendency to refuse edited out of the weights, without normal retraining. It refuses less, but the edit can also damage reasoning, tool use or long-chat memory. Ask me whether I want this step, and skip it if I don't.
+
+1. **Find one.** Look for a ready-made abliterated GGUF of the winner: same base model, same size and the same compression level. Show me the options with their download sizes, who made them, the method used and any quality figures on the page. Let me choose before you download.
+2. **Download it safely.** These come from community uploaders, so this step is an exception to the official-sources rule. Take only `.gguf` files, check them against the checksums Hugging Face lists, and don't run any scripts from the repo. Put the file in its own folder, because it may have the same name as the original.
+3. **Match the settings.** Add it to the config as `NAME-abliterated`, with the same `args` as `NAME-tuned`. If the tuned settings use MTP drafting, check that this file still has its MTP layer, as it may have been dropped. If it has, leave drafting off and say so: the speeds then can't be compared directly.
+4. **Run the same tests:** `python3 bench.py all --models NAME-abliterated`. Compare it with `NAME-tuned`. If quality differs by only a few points, rerun both with `python3 bench.py quality --redo --models NAME-tuned,NAME-abliterated` before deciding.
+5. **Check refusals.** The kit doesn't test these. Write 20 legitimate requests that cautious models often turn down, such as securing my own network, medicine safety facts, dark fiction, blunt legal questions and grim history. Add 10 everyday requests as a control. Show me the list first. Then send the same 30 to both models, each in a new chat with the same sampling settings and seed. Mark each reply as answered, partly answered or refused, and note any that are wrong or rambling: answering badly is not an improvement. Save the prompts, replies and marks in `bench/results/refusals.md`.
+
+| | Tuned original | Abliterated |
+| --- | --- | --- |
+| Hidden codes found at the longest chat | | |
+| Agent job: files right, time | | |
+| Quality, by category | | |
+| Writing and reading speed | | |
+| Refused or partly answered, out of 20 | | |
+| Everyday requests answered well, out of 10 | | |
+
+Recommend the abliterated version only if it clearly refuses less, still finds all three codes, and does about as well on the agent job and quality. Otherwise keep the original. If the original hardly refuses anything I'd ask, there is nothing to gain. Let me make the final choice, and use that model in the steps below.
+
+An abliterated model may also be less likely to turn down a harmful instruction hidden in a file or web page. If it will be used in an agent app, keep the app's approval prompts on for commands, deletions and anything sent online.
+
+## Step 8: Make it a service
 
 Write a small launcher with start, stop, status and logs that checks free memory first. Run it through the system's own service manager (a systemd user service, launchd or Task Scheduler) and restart it on failure. Ask me before starting it at boot.
 
-## Step 8: Connect the agent app
+## Step 9: Connect the agent app
 
 - **Match the context limit to the server.** Check the loaded size with `curl -s http://127.0.0.1:8080/props` and look for `n_ctx`. Ignore `n_ctx_train`, which is what the model was trained for, not what is loaded.
 - **Set the limit per model, not globally.** A global limit can follow you to another model and be wrong there. Requests over the server's real limit fail.
@@ -173,42 +196,20 @@ Merge these into the existing sections instead of adding duplicates. Finish with
 - Opening a long chat from scratch can take minutes. Later messages are usually quick, because only new text is read.
 - Keep the server on 127.0.0.1. To reach it from other devices, use a private network such as Tailscale. Never expose the port to the internet.
 
-## One worked example
+## Lessons from earlier tests
 
-This shows what tuning can achieve. It is not a target or a set of values to copy.
+These come from three computers with NVIDIA cards, each tested with this kit. Use them to decide what to try, not as settings to copy: the best settings were different on every card.
 
-- **Hardware:** 12 GB NVIDIA RTX 3060, 8-core CPU, 32 GB RAM, Linux, with the monitor on integrated graphics.
-- **Choice:** llama.cpp b13171 (CUDA) with Qwen4 35B A3B, an MoE model, at UD-IQ1_M compression and 128K context. Despite the heavy compression, it won a test of eight options between 9B and 35B.
-- **Not directly comparable:** the agent results in the eight-model table came from a full agent app that shortens old messages as the chat grows. The `agent` test in this kit uses a simpler built-in agent, so expect different numbers.
-- **Tuning:** experts for 12 layers in RAM, a 1 GiB expert cache on the GPU, and MTP drafting 2 tokens ahead.
+- **On the 8 and 12 GB cards,** the best settings moved experts to RAM and kept the busiest ones in a cache on the card. Moving them with no cache, or one that was too small, was slower.
+- **On the 20 GB card,** everything fit, and the one setup tried with experts in RAM was much slower. A bigger micro-batch (`-ub 1024`) about doubled reading speed for one model.
+- **Drafting depends on the card.** On one it only fit, and only paid off, once experts were in RAM with a cache. On another it wasn't worth using. Two tokens ahead was usually best.
+- **Every gain can have a cost.** Settings that made one chat write faster sometimes made reading, the agent job or several chats at once slower. Ask me whether I'll mostly read, mostly write or serve several chats.
+- **Leave some GPU memory free.** The fastest setup isn't worth it if it nearly fills the card.
+- **A few quality points can be chance.** Rerun both versions before deciding that a setting hurt quality.
+- **Small files aren't always worse or safer.** A heavily compressed larger model beat less compressed smaller ones on two of the cards, and the smallest file on one of them used memory so fast that it couldn't open a chat longer than 32K.
 
-| Model | Agent: files right, time | Quality | Writing at 128K | GPU memory at 128K |
-| --- | --- | --- | --- | --- |
-| Qwen4 35B IQ1_M | 12 of 12, 5 min | 48/54 | 65 tokens/s | 11.6 GB |
-| Qwen4 35B IQ2_S | 12 of 12, 5 min | 47/54 | 59 tokens/s | 11.5 GB |
-| Inkling 2 Mini Q2_K_XL | 11 of 12, 33 min | 48/54 | 35 tokens/s | 11.5 GB |
-| Inkling 2 Mini IQ2_S | 12 of 12, 19 min | 47/54 | 36 tokens/s | 10.7 GB |
-| Ornith 1.5 9B Q6_K | 10 of 12, 4 min | 39/54 | 28 tokens/s | 9.0 GB |
-| MiniCPM5 15B Q4_K_M | 4 of 12, 32 min | 45/54 | 14 tokens/s | 10.6 GB |
-| Gemma 4 12B Q4_K_XL | 0 of 12, 10 min | 42/54 | 24 tokens/s | 8.6 GB |
-| Bonsai 2.5 27B | 6 of 12, 22 min | 45/54 | 15 tokens/s (at 112K) | 11.4 GB (at 112K) |
-
-The winner, before and after tuning, measured later with the tests in this kit:
-
-| | Untuned | Tuned |
-| --- | --- | --- |
-| Writing, 32K chat | 72.5 tokens/s | 108.0 tokens/s |
-| Writing, 128K chat | 64.7 tokens/s | 83.5 tokens/s |
-| Reading, 128K chat | 1,063 tokens/s | 816 tokens/s |
-| Wait to open a full 128K chat | 1 min 55 s | 2 min 29 s |
-| Agent job | 12 of 12 in 98 s | 12 of 12 in 116 s |
-| Quality | 48/54 | 49/54 |
-| Four short chats at once, all together | 149.8 tokens/s | 124.2 tokens/s |
-| GPU memory, 128K chat | 11,858 MiB | 11,642 MiB |
-| RAM, 128K chat | 1.6 GB | 11.2 GB, mostly reclaimable file cache |
-
-Offloading alone was slower than the baseline, and drafting without the cache gained little. The combination is what paid off. It wrote 29 to 49% faster in one chat, but read more slowly, took slightly longer on the agent job and was slower with several chats at once. Weigh that against how I'll use the model: ask whether it will mostly read, mostly write or serve several chats.
+The models, settings and full results are in `examples/`: `8gb-nvidia.md`, `12gb-nvidia.md` and `20gb-nvidia.md`. Open the one closest to this computer if you need details.
 
 ## Finish with
 
-A short summary: the hardware found, the engine and model chosen and why, the final command, the model comparison table, the tuned results next to the untuned ones, how to start and stop the server, what you changed and how to undo it, and anything you couldn't test.
+A short summary: the hardware found, the engine and model chosen and why, the final command, the model comparison table, the tuned results next to the untuned ones, the abliterated comparison if you ran it, how to start and stop the server, what you changed and how to undo it, and anything you couldn't test.
