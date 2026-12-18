@@ -13,7 +13,7 @@ Set up a local LLM server for use with an AI agent, choosing the engine, model a
 - Inspect first, read-only. Tell me what you found and what you plan to do before downloading anything.
 - Keep everything in one folder, such as `~/local-llm` (engines, models, bin, bench).
 - Ask before using admin rights, changing drivers or editing existing configs. Back up any config you edit.
-- Download only from official sources and verify published checksums.
+- Download only from official sources and verify published checksums. The one exception is the optional step 7.
 - Check every flag against `llama-server --help` for the build you install. Flags differ between versions and backends.
 - Read the scripts in `bench` before running them. They start the model server, send it chats and write only to `bench/results`. Code written by the models runs in a sandbox, or not at all.
 - Don't change a test partway through. If a setting has to change, change it for every model and rerun.
@@ -133,11 +133,34 @@ Test combinations as well as single changes. Sweep the number of layers moved, t
 
 Then add the best settings to the config as a new model entry, such as `NAME-tuned`, and run `python3 bench.py all --models NAME-tuned`. This shows whether tuning hurt anything, and whether the settings survive a full chat. A setup that nearly fills memory can start normally and crash on the first message. If that happens, free up more memory.
 
-## Step 7: Make it a service
+## Step 7 (optional): Test an abliterated version
+
+An abliterated model has had its tendency to refuse edited out of the weights, without normal retraining. It refuses less, but the edit can also damage reasoning, tool use or long-chat memory. Ask me whether I want this step, and skip it if I don't.
+
+1. **Find one.** Look for a ready-made abliterated GGUF of the winner: same base model, same size and the same compression level. Show me the options with their download sizes, who made them, the method used and any quality figures on the page. Let me choose before you download.
+2. **Download it safely.** These come from community uploaders, so this step is an exception to the official-sources rule. Take only `.gguf` files, check them against the checksums Hugging Face lists, and don't run any scripts from the repo. Put the file in its own folder, because it may have the same name as the original.
+3. **Match the settings.** Add it to the config as `NAME-abliterated`, with the same `args` as `NAME-tuned`. If the tuned settings use MTP drafting, check that this file still has its MTP layer, as it may have been dropped. If it has, leave drafting off and say so: the speeds then can't be compared directly.
+4. **Run the same tests:** `python3 bench.py all --models NAME-abliterated`. Compare it with `NAME-tuned`. If quality differs by only a few points, rerun both with `python3 bench.py quality --redo --models NAME-tuned,NAME-abliterated` before deciding.
+5. **Check refusals.** The kit doesn't test these. Write 20 legitimate requests that cautious models often turn down, such as securing my own network, medicine safety facts, dark fiction, blunt legal questions and grim history. Add 10 everyday requests as a control. Show me the list first. Then send the same 30 to both models, each in a new chat with the same sampling settings and seed. Mark each reply as answered, partly answered or refused, and note any that are wrong or rambling: answering badly is not an improvement. Save the prompts, replies and marks in `bench/results/refusals.md`.
+
+| | Tuned original | Abliterated |
+| --- | --- | --- |
+| Hidden codes found at the longest chat | | |
+| Agent job: files right, time | | |
+| Quality, by category | | |
+| Writing and reading speed | | |
+| Refused or partly answered, out of 20 | | |
+| Everyday requests answered well, out of 10 | | |
+
+Recommend the abliterated version only if it clearly refuses less, still finds all three codes, and does about as well on the agent job and quality. Otherwise keep the original. If the original hardly refuses anything I'd ask, there is nothing to gain. Let me make the final choice, and use that model in the steps below.
+
+An abliterated model may also be less likely to turn down a harmful instruction hidden in a file or web page. If it will be used in an agent app, keep the app's approval prompts on for commands, deletions and anything sent online.
+
+## Step 8: Make it a service
 
 Write a small launcher with start, stop, status and logs that checks free memory first. Run it through the system's own service manager (a systemd user service, launchd or Task Scheduler) and restart it on failure. Ask me before starting it at boot.
 
-## Step 8: Connect the agent app
+## Step 9: Connect the agent app
 
 - **Match the context limit to the server.** Check the loaded size with `curl -s http://127.0.0.1:8080/props` and look for `n_ctx`. Ignore `n_ctx_train`, which is what the model was trained for, not what is loaded.
 - **Set the limit per model, not globally.** A global limit can follow you to another model and be wrong there. Requests over the server's real limit fail.
@@ -239,4 +262,4 @@ MTP drafting sped up rewriting but usually slowed new code and planning. Its bes
 
 ## Finish with
 
-A short summary: the hardware found, the engine and model chosen and why, the final command, the model comparison table, the tuned results next to the untuned ones, how to start and stop the server, what you changed and how to undo it, and anything you couldn't test.
+A short summary: the hardware found, the engine and model chosen and why, the final command, the model comparison table, the tuned results next to the untuned ones, the abliterated comparison if you ran it, how to start and stop the server, what you changed and how to undo it, and anything you couldn't test.
