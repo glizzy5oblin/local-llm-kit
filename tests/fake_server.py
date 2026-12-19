@@ -1,10 +1,11 @@
 """Stands in for llama-server in the tests. It takes the same options and answers like a simple, well-behaved model."""
-import json, re, sys
+import json, re, socket, sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 arg = lambda n: sys.argv[sys.argv.index(n) + 1]
 if "--not-a-flag" in sys.argv: sys.exit("error: invalid argument: --not-a-flag")
 tokens = lambda s: len(s) // 4 + 1
+speed = 50 + 5 * int(arg("-t")) if "-t" in sys.argv else 50   # more threads are faster, so that tuning has something to find
 
 def reply(b):
     """Returns (text, tool calls) for a chat request."""
@@ -39,8 +40,9 @@ class H(BaseHTTPRequestHandler):
             m = {"role": "assistant", "content": text}
             if calls: m["tool_calls"] = [{"id": f"c{i}", "type": "function", "function": {"name": f, "arguments": json.dumps(a)}} for i, (f, a) in enumerate(calls)]
             return self.send(json.dumps({"choices": [{"message": m, "finish_reason": "tool_calls" if calls else "stop"}], "usage": use,
-                                         "timings": {"predicted_per_second": 50.0, "prompt_per_second": 500.0}}).encode())
+                                         "timings": {"predicted_per_second": float(speed), "prompt_per_second": speed * 10.0}}).encode())
         ev = [{"choices": [{"delta": {"content": w + " "}}]} for w in text.split()] + [{"choices": [{"delta": {}, "finish_reason": "stop"}]}, {"choices": [], "usage": use}]
         self.send(("".join(f"data: {json.dumps(e)}\n\n" for e in ev) + "data: [DONE]\n\n").encode(), "text/event-stream")
 
+socket.getfqdn = lambda *a: "localhost"   # HTTPServer looks up this computer's name when it starts, which takes over 30 s on GitHub's Macs
 ThreadingHTTPServer(("127.0.0.1", int(arg("--port"))), H).serve_forever()

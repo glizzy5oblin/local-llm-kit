@@ -2,7 +2,7 @@
   "server": "~/local-llm/engines/llama.cpp/llama-server",
   "library_path": "",
   "port": 8099,
-  "common_args": ["-ngl", "99", "-fit", "off", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0", "-no-kvu", "-b", "2048", "--jinja"],
+  "common_args": ["-ngl", "99", "-fit", "off", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0", "-no-kvu", "-b", "2048", "--cache-ram", "2048", "--jinja"],
   "start_timeout": 600,
   "request_timeout": 3600,
 

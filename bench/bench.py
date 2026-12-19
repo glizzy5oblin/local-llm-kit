@@ -43,12 +43,22 @@ WIN_MEMORY = """$ErrorActionPreference='SilentlyContinue'; $c='Win32_PerfFormatt
 $p=@(Get-CimInstance ($c+'GPUProcessMemory') | Where-Object { $_.Name -like 'pid_@PID_*' }); $a=@(Get-CimInstance ($c+'GPUAdapterMemory'))
 function Total($x,$n) { if ($x.Count) { [math]::Floor(($x | Measure-Object $n -Sum).Sum / 1MB) } else { $null } }
 ConvertTo-Json -Compress @{ ram=[math]::Floor((Get-Process -Id @PID).WorkingSet64 / 1MB); own=(Total $p 'DedicatedUsage'); shared=(Total $p 'SharedUsage'); card=(Total $a 'DedicatedUsage') }"""
+# For PCs that lack those classes. Second choice, because the counter names can be translated on Windows in other languages.
+WIN_COUNTERS = """$ErrorActionPreference='SilentlyContinue'
+$s=@((Get-Counter -Counter '\\GPU Process Memory(pid_@PID_*)\\Dedicated Usage','\\GPU Process Memory(pid_@PID_*)\\Shared Usage','\\GPU Adapter Memory(*)\\Dedicated Usage').CounterSamples)
+function Total($like) { $x=@($s | Where-Object { $_.Path -like $like }); if ($x.Count) { [math]::Floor(($x | Measure-Object CookedValue -Sum).Sum / 1MB) } else { $null } }
+ConvertTo-Json -Compress @{ ram=[math]::Floor((Get-Process -Id @PID).WorkingSet64 / 1MB); own=(Total '*gpu process memory*dedicated usage'); shared=(Total '*gpu process memory*shared usage'); card=(Total '*gpu adapter memory*dedicated usage') }"""
+WIN_SCRIPTS = [WIN_MEMORY, WIN_COUNTERS]
 def win_memory(pid):
     """Windows' own counters, in MiB: the process's RAM, its dedicated and shared GPU memory, and all dedicated GPU memory in use."""
-    try:
-        o = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", WIN_MEMORY.replace("@PID", str(pid))], capture_output=True, text=True, timeout=60).stdout
-        return {k: None if v is None else int(v) for k, v in json.loads(o).items()}
-    except (OSError, ValueError, subprocess.TimeoutExpired): return {}
+    m = {}
+    for s in list(WIN_SCRIPTS):
+        try:
+            o = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", s.replace("@PID", str(pid))], capture_output=True, text=True, timeout=60).stdout
+            m = {k: None if v is None else int(v) for k, v in json.loads(o).items()}
+        except (OSError, ValueError, subprocess.TimeoutExpired): continue
+        if m.get("card") is not None: WIN_SCRIPTS[:] = [s]; break   # it works here, so use only this one from now on
+    return m
 
 def spill_note(own, shared, args):
     """Windows can quietly move GPU memory that doesn't fit into normal RAM, which is very slow. Integrated graphics always use shared memory, so they are left out."""
@@ -121,7 +131,7 @@ def start(model, name, lanes, ctx, ub=256, extra=()):
 
 def log_error():
     with open(LOG, errors="replace") as f: T = f.read().splitlines()
-    for pat in (r"out of memory|unable to allocate|failed to allocate", r"no such file|invalid argument|unknown argument|failed to open", r"failed to|error"):
+    for pat in (r"out of memory|unable to allocate|failed to allocate|resource allocation failed", r"no such file|invalid argument|unknown argument|failed to open", r"failed to|error"):
         L = [x.strip() for x in T if re.search(pat, x, re.I)]
         if L: return L[0][:200]
     return "see " + os.path.basename(LOG)
@@ -253,23 +263,24 @@ def test_quality(m):
 JOBS = {"new code": "Ignore the notes. Write a Python class for a thread-safe priority job queue with retries, and explain it.",
         "planning": "Ignore the notes. Plan a move of a small web shop to a new server in detailed steps, with risks.",
         "rewriting": "Ignore the notes. Rewrite this file with type hints and change nothing else:\n\n" + agent.fix_files()["mod1.py"]}
+def tune_one(m, v):
+    """Measures one set of extra options and saves the result."""
+    ctx = CFG["tune"]["context"]; s = " ".join(v) or "(baseline)"; err = start(m, "tune", 1, ctx, extra=v); w = {}; read = None
+    if not err:
+        with Peak() as p:
+            try:
+                head = "".join(notes(min(10000, ctx * .6)))
+                for name, j in JOBS.items():
+                    x = chat([{"role": "user", "content": head + "\n\n" + j}], max_tokens=min(700, ctx // 8))["timings"]
+                    w[name] = round(x["predicted_per_second"], 1); read = read or round(x["prompt_per_second"])   # later jobs reuse the notes
+            except Exception as e: err = failure(e)
+    if err: save(m, "tune", s, error=err)
+    else: save(m, "tune", s, write_tps=round(statistics.mean(w.values()), 1), **w, read_tps=read, gpu_mib=p.gpu, ram_mib=p.ram, **p.note())
+    stop()
+
 def test_tune(m):
-    t = CFG["tune"]; ctx = t["context"]
-    for v in t["variants"]:
-        s = " ".join(v) or "(baseline)"
-        if not todo(m, "tune", s): continue
-        err = start(m, "tune", 1, ctx, extra=v); w = {}; read = None
-        if not err:
-            with Peak() as p:
-                try:
-                    head = "".join(notes(min(10000, ctx * .6)))
-                    for name, j in JOBS.items():
-                        x = chat([{"role": "user", "content": head + "\n\n" + j}], max_tokens=min(700, ctx // 8))["timings"]
-                        w[name] = round(x["predicted_per_second"], 1); read = read or round(x["prompt_per_second"])   # later jobs reuse the notes
-                except Exception as e: err = failure(e)
-        if err: save(m, "tune", s, error=err)
-        else: save(m, "tune", s, write_tps=round(statistics.mean(w.values()), 1), **w, read_tps=read, gpu_mib=p.gpu, ram_mib=p.ram, **p.note())
-        stop()
+    for v in CFG["tune"]["variants"]:
+        if todo(m, "tune", " ".join(v) or "(baseline)"): tune_one(m, v)
 
 # ---------- report ----------
 def shards(path):
