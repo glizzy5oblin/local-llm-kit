@@ -2,6 +2,7 @@
 import json, os, shutil, socket, subprocess, sys, tempfile, unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, os.path.join(ROOT, "bench"))
+from unittest import mock
 import bench, quality, sandbox, tasks_tools
 from tasks_text import rcheck
 
@@ -64,6 +65,19 @@ class Kit(unittest.TestCase):
         m = bench.win_memory(os.getpid()); print(m); self.assertGreater(m["ram"], 0); self.assertEqual(set(m), {"ram", "own", "shared", "card"})
         o = subprocess.run(["powershell", "-NoProfile", "-Command", "foreach ($n in 'GPUProcessMemory','GPUAdapterMemory') { (Get-CimClass ('Win32_PerfFormattedData_GPUPerformanceCounters_'+$n)).CimClassProperties.Name }"],
                            capture_output=True, text=True); print(o.stdout.split(), o.stderr[:300])
+
+    @unittest.skipUnless(os.name == "nt", "Windows only")
+    def test_windows_fallback(self):
+        with mock.patch.object(bench, "WIN_SCRIPTS", [bench.WIN_COUNTERS]): m = bench.win_memory(os.getpid())
+        print(m); self.assertGreater(m["ram"], 0); self.assertEqual(set(m), {"ram", "own", "shared", "card"})
+
+    def test_windows_memory_falls_back(self):
+        blank, full = '{"ram":9,"own":null,"shared":null,"card":null}', '{"ram":9,"own":5,"shared":1,"card":7}'
+        for first, calls in ((blank, 3), ("", 3), (full, 2)):   # two readings: the script that works is remembered
+            def run(cmd, **k): return subprocess.CompletedProcess(cmd, 0, first if "Win32_" in cmd[-1] else full)
+            with mock.patch.object(bench, "WIN_SCRIPTS", [bench.WIN_MEMORY, bench.WIN_COUNTERS]), mock.patch.object(bench.subprocess, "run", side_effect=run) as r:
+                for _ in range(2): self.assertEqual(bench.win_memory(1), {"ram": 9, "own": 5, "shared": 1, "card": 7})
+                self.assertEqual(r.call_count, calls)
 
     def test_spill_warning(self):
         self.assertIn("doesn't fit", bench.spill_note(11000, 3000, [])); self.assertIn("on purpose", bench.spill_note(11000, 3000, ["--n-cpu-moe", "12"]))

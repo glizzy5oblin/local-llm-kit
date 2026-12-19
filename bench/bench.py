@@ -43,12 +43,22 @@ WIN_MEMORY = """$ErrorActionPreference='SilentlyContinue'; $c='Win32_PerfFormatt
 $p=@(Get-CimInstance ($c+'GPUProcessMemory') | Where-Object { $_.Name -like 'pid_@PID_*' }); $a=@(Get-CimInstance ($c+'GPUAdapterMemory'))
 function Total($x,$n) { if ($x.Count) { [math]::Floor(($x | Measure-Object $n -Sum).Sum / 1MB) } else { $null } }
 ConvertTo-Json -Compress @{ ram=[math]::Floor((Get-Process -Id @PID).WorkingSet64 / 1MB); own=(Total $p 'DedicatedUsage'); shared=(Total $p 'SharedUsage'); card=(Total $a 'DedicatedUsage') }"""
+# For PCs that lack those classes. Second choice, because the counter names can be translated on Windows in other languages.
+WIN_COUNTERS = """$ErrorActionPreference='SilentlyContinue'
+$s=@((Get-Counter -Counter '\\GPU Process Memory(pid_@PID_*)\\Dedicated Usage','\\GPU Process Memory(pid_@PID_*)\\Shared Usage','\\GPU Adapter Memory(*)\\Dedicated Usage').CounterSamples)
+function Total($like) { $x=@($s | Where-Object { $_.Path -like $like }); if ($x.Count) { [math]::Floor(($x | Measure-Object CookedValue -Sum).Sum / 1MB) } else { $null } }
+ConvertTo-Json -Compress @{ ram=[math]::Floor((Get-Process -Id @PID).WorkingSet64 / 1MB); own=(Total '*gpu process memory*dedicated usage'); shared=(Total '*gpu process memory*shared usage'); card=(Total '*gpu adapter memory*dedicated usage') }"""
+WIN_SCRIPTS = [WIN_MEMORY, WIN_COUNTERS]
 def win_memory(pid):
     """Windows' own counters, in MiB: the process's RAM, its dedicated and shared GPU memory, and all dedicated GPU memory in use."""
-    try:
-        o = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", WIN_MEMORY.replace("@PID", str(pid))], capture_output=True, text=True, timeout=60).stdout
-        return {k: None if v is None else int(v) for k, v in json.loads(o).items()}
-    except (OSError, ValueError, subprocess.TimeoutExpired): return {}
+    m = {}
+    for s in list(WIN_SCRIPTS):
+        try:
+            o = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", s.replace("@PID", str(pid))], capture_output=True, text=True, timeout=60).stdout
+            m = {k: None if v is None else int(v) for k, v in json.loads(o).items()}
+        except (OSError, ValueError, subprocess.TimeoutExpired): continue
+        if m.get("card") is not None: WIN_SCRIPTS[:] = [s]; break   # it works here, so use only this one from now on
+    return m
 
 def spill_note(own, shared, args):
     """Windows can quietly move GPU memory that doesn't fit into normal RAM, which is very slow. Integrated graphics always use shared memory, so they are left out."""
