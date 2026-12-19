@@ -93,6 +93,20 @@ Each test ran once, and results vary between runs. One quality answer was re-mar
 
 The full results, including all 23 setups that were tried and the earlier comparison of eight models, are in [`examples/12gb-nvidia.md`](examples/12gb-nvidia.md).
 
+### What `start.py` found by itself
+
+The tuning above was run separately, before `start.py` could tune. Later, `start.py` did the whole job on the same computer (llama.cpp b13368). It compared four models, and the two versions of Qwen4 35B were close, so it repeated their agent and quality tests. IQ1_M wasn't clearly faster overall, so it kept IQ2_XXS and tuned it:
+
+| | Untuned | Tuned |
+| --- | --- | --- |
+| Writing, 128K chat | 53.1 tokens/s | 86.5 tokens/s |
+| Reading, 128K chat | 988 tokens/s | 1,231 tokens/s |
+| Agent job | 12 of 12 in 116 s | 12 of 12 in 86 s |
+| Quality | 50.5/54 | 51/54 |
+| GPU memory, 128K chat | 11,402 MiB | 11,599 MiB |
+
+The untuned agent and quality results are averages of two runs. This time reading got faster too, so the agent job took 26% less time. The settings it added were `-ub 1024 --n-cpu-moe 24 --moe-cache-mib 2560 --spec-type draft-mtp --spec-draft-n-max 2 -ctkd q8_0 -ctvd q8_0 --spec-draft-n-ubatch 32`.
+
 ## Example: eight models on an 8 GB card
 
 Measured on a different computer with an 8 GB NVIDIA card and 16 CPU threads, all with this version of the kit, before tuning. Every model moved part of itself to RAM to fit (`--n-cpu-moe` or `--n-cpu-ffn`). Writing and GPU memory are at the longest chat that passed.
@@ -220,7 +234,7 @@ If it's interrupted, run the same command again and it carries on where it stopp
 | Windows, other hardware | Passes its automatic tests with a fake model, but not yet tried with a real one |
 | AMD, Intel, Apple Silicon | Should work with the right llama.cpp build, but not yet tried with a real model |
 
-`start.py` is newer. It has picked, downloaded and tried real models on Linux with an RTX 3060, and on Linux without a graphics card. Its detection and model choice are also tested with simulated cards from 4 to 96 GB. It hasn't yet been tried with a real AMD or Intel card, or with real models on Windows or a Mac.
+`start.py` is newer. It has done everything, from picking models to testing the tuned winner, on Linux with an RTX 3060. It has also picked, downloaded and tried real models on Linux without a graphics card. Its detection and model choice are also tested with simulated cards from 4 to 96 GB. It hasn't yet been tried with a real AMD or Intel card, or with real models on Windows or a Mac.
 
 GPU memory is read automatically on NVIDIA, on AMD under Linux, and on most cards under Windows. Elsewhere, use your system's own tool. Reports from other hardware are welcome as issues.
 
