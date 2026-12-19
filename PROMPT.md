@@ -206,17 +206,20 @@ Merge these into the existing sections instead of adding duplicates. Finish with
 
 ## Lessons from earlier tests
 
-These come from three computers with NVIDIA cards, each tested with this kit. Use them to decide what to try, not as settings to copy: the best settings were different on every card.
+These come from four computers with NVIDIA cards, each tested with this kit. Use them to decide what to try, not as settings to copy: the best settings were different on every card.
 
-- **On the 8 and 12 GB cards,** the best settings moved experts to RAM and kept the busiest ones in a cache on the card. Moving them with no cache, or one that was too small, was slower.
-- **On the 20 GB card,** everything fit, and the one setup tried with experts in RAM was much slower. A bigger micro-batch (`-ub 1024`) about doubled reading speed for one model.
+- **On the 8, 12 and 16 GB cards,** the best settings moved experts to RAM and kept the busiest ones in a cache on the card. Moving them with no cache, or one that was too small, was slower.
+- **On the 20 GB card,** everything fit, and the one setup tried with experts in RAM was much slower.
+- **A bigger micro-batch can speed up reading a lot.** `-ub 1024` alone about doubled it for one model on the 16 GB card and one on the 20 GB card.
 - **Drafting depends on the card.** On one it only fit, and only paid off, once experts were in RAM with a cache. On another it wasn't worth using. Two tokens ahead was usually best.
 - **Every gain can have a cost.** Settings that made one chat write faster sometimes made reading, the agent job or several chats at once slower. Ask me whether I'll mostly read, mostly write or serve several chats.
-- **Leave some GPU memory free.** The fastest setup isn't worth it if it nearly fills the card.
+- **Leave some GPU memory free.** The fastest setup isn't worth it if it nearly fills the card, above all when the card also runs the desktop.
+- **Watch RAM too.** llama.cpp keeps old chats in RAM, up to 8 GB by default, and one 32 GB computer ran low. Limiting it to 2 GB with `--cache-ram 2048` fixed that. Use the limit in the final command too.
+- **A lower `--n-cpu-moe` in a variant may be ignored.** If the model's own `args` already set a higher number, the higher one stayed in use. To test fewer layers in RAM, add a separate model entry without it.
 - **A few quality points can be chance.** Rerun both versions before deciding that a setting hurt quality.
 - **Small files aren't always worse or safer.** A heavily compressed larger model beat less compressed smaller ones on two of the cards, and the smallest file on one of them used memory so fast that it couldn't open a chat longer than 32K.
 
-The models, settings and full results are in `examples/`: `8gb-nvidia.md`, `12gb-nvidia.md` and `20gb-nvidia.md`. Open the one closest to this computer if you need details.
+The models, settings and full results are in `examples/`: `8gb-nvidia.md`, `12gb-nvidia.md`, `16gb-nvidia.md` and `20gb-nvidia.md`. Open the one closest to this computer if you need details.
 
 ## Finish with
 

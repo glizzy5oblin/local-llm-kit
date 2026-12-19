@@ -131,6 +131,37 @@ The settings were `-ub 1024 --n-cpu-moe 40 --moe-cache-mib 2560`. They read the 
 
 The full results, including all 16 settings that were tried, are in [`examples/8gb-nvidia.md`](examples/8gb-nvidia.md).
 
+## Example: six models on a 16 GB card, on Windows
+
+Measured on an RTX 5080 16 GB that also runs the desktop, with 32 GB of RAM and 16 CPU threads (Windows 10, llama.cpp b13368), before tuning. Writing and GPU memory are at the longest chat that passed. The top three ran the quality test twice.
+
+| Model | Longest chat that passed | Agent: files right, time | Quality | Writing | GPU memory |
+| --- | --- | --- | --- | --- | --- |
+| **Qwen4 35B Q2_K_XL** | 128K | 12 of 12, 44 s | 50 and 49/54 | 120.2 tokens/s | 14.6 GB |
+| Qwen4 35B IQ3_XXS | 128K | 12 of 12, 55 s | 50 and 48/54 | 95.3 tokens/s | 15.3 GB |
+| Inkling 2 Mini IQ3_XXS | 128K | 12 of 12, 85 s | 51 and 47/54 | 81.1 tokens/s | 13.9 GB |
+| Muse Glimmer 30B IQ3_M | 128K | 12 of 12, 84 s | 48/54 | 41.9 tokens/s | 13.9 GB |
+| LFM2.5 24B Q3_K_XL | 96K | 0 of 12, 54 s | 41/54 | 184.4 tokens/s | 12.1 GB |
+| Ornith 1.5 9B Q8_0 | 128K | 12 of 12, 40 s | 39/54 | 67.4 tokens/s | 11.2 GB |
+
+The top three tied on quality, so speed decided it.
+
+### The winner, before and after tuning
+
+| | Untuned | Tuned |
+| --- | --- | --- |
+| Writing, 32K chat | 115.9 tokens/s | 143.6 tokens/s |
+| Writing, 128K chat | 120.2 tokens/s | 142.9 tokens/s |
+| Reading, 128K chat | 2,684 tokens/s | 3,146 tokens/s |
+| Agent job | 12 of 12 in 44 s | 12 of 12 in 34 s |
+| Quality, two runs | 50 and 49/54 | 52 and 48/54 |
+| Four short 16K chats at once, all together | 214.7 tokens/s | 120.5 tokens/s |
+| GPU memory, 128K chat | 14,904 MiB | 14,819 MiB |
+
+The settings were `--n-cpu-moe 12 --moe-cache-mib 1024 -ub 1024 --spec-type draft-mtp --spec-draft-n-max 2 -ctkd q8_0 -ctvd q8_0 --spec-draft-n-ubatch 32`. They suit one long chat: several short chats at once ran at about half the speed.
+
+The full results, including all 41 setups that were tried, are in [`examples/16gb-nvidia.md`](examples/16gb-nvidia.md).
+
 ## Example: five models on a 20 GB card, on Windows
 
 Measured on an RTX A4500 20 GB in a Windows 11 cloud PC with 28 GB of RAM and 8 CPU threads (llama.cpp b13267), before tuning. Every model fit on the card at 128K. Writing and GPU memory are at 128K, the longest chat tested, which every model passed.
@@ -185,7 +216,7 @@ If it's interrupted, run the same command again and it carries on where it stopp
 | --- | --- |
 | Linux with an NVIDIA card | Every test was run here with a 35B model, on 8 GB and 12 GB cards |
 | Linux, CPU only | This version's scripts were tried here with a very small model |
-| Windows with an NVIDIA card | Every test except the coding tasks was run with real models on a 20 GB card. See below. |
+| Windows with an NVIDIA card | Every test was run with real models on a 16 GB card, and all but the coding tasks on a 20 GB card. See below. |
 | Windows, other hardware | Passes its automatic tests with a fake model, but not yet tried with a real one |
 | AMD, Intel, Apple Silicon | Should work with the right llama.cpp build, but not yet tried with a real model |
 
