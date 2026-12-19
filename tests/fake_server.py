@@ -1,5 +1,5 @@
 """Stands in for llama-server in the tests. It takes the same options and answers like a simple, well-behaved model."""
-import json, re, sys
+import json, re, socket, sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 arg = lambda n: sys.argv[sys.argv.index(n) + 1]
@@ -44,4 +44,5 @@ class H(BaseHTTPRequestHandler):
         ev = [{"choices": [{"delta": {"content": w + " "}}]} for w in text.split()] + [{"choices": [{"delta": {}, "finish_reason": "stop"}]}, {"choices": [], "usage": use}]
         self.send(("".join(f"data: {json.dumps(e)}\n\n" for e in ev) + "data: [DONE]\n\n").encode(), "text/event-stream")
 
+socket.getfqdn = lambda *a: "localhost"   # HTTPServer looks up this computer's name when it starts, which takes over 30 s on GitHub's Macs
 ThreadingHTTPServer(("127.0.0.1", int(arg("--port"))), H).serve_forever()

@@ -175,7 +175,8 @@ class Files(unittest.TestCase):
             def do_GET(self):
                 r = self.headers.get("Range"); ranges.append(r); n = int(r[6:-1]) if r else 0
                 self.send_response(206 if r else 200); self.send_header("Content-Length", str(len(data) - n)); self.end_headers(); self.wfile.write(data[n:])
-        s = ThreadingHTTPServer(("127.0.0.1", 0), H); threading.Thread(target=s.serve_forever, daemon=True).start(); self.addCleanup(s.server_close); self.addCleanup(s.shutdown)
+        with mock.patch("socket.getfqdn", return_value="localhost"): s = ThreadingHTTPServer(("127.0.0.1", 0), H)   # the name lookup is very slow on GitHub's Macs
+        threading.Thread(target=s.serve_forever, daemon=True).start(); self.addCleanup(s.server_close); self.addCleanup(s.shutdown)
         url = f"http://127.0.0.1:{s.server_address[1]}/x"; p = os.path.join(self.dir, "m", "x.gguf"); os.makedirs(os.path.dirname(p))
         with open(p + ".part", "wb") as f: f.write(data[:1_000_000])
         with contextlib.redirect_stdout(io.StringIO()):
@@ -193,6 +194,13 @@ class Files(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.dir, "evil")))
 
 class Problems(unittest.TestCase):
+    def test_command_finds_far_libraries(self):
+        server = os.path.abspath(os.path.join("e", "bin", "llama-server")); near = os.path.dirname(server); far = os.path.abspath(os.path.join("e", "cudart"))
+        with mock.patch.object(start.sys, "platform", "linux"):
+            self.assertEqual(start.library_prefix(server, os.pathsep.join([far, near])), ["env", "LD_LIBRARY_PATH=" + far])
+            self.assertEqual(start.library_prefix(server, near), []); self.assertEqual(start.library_prefix(server, None), [])
+        with mock.patch.object(start.sys, "platform", "win32"): self.assertEqual(start.library_prefix(server, far), [])
+
     def test_memory_errors_are_recognised(self):
         d = tempfile.mkdtemp(prefix="kit-test-"); self.addCleanup(shutil.rmtree, d, True); p = os.path.join(d, "x.log")
         for text, memory in (("ggml-cuda.cu:117: CUDA error\n0.01 E CUDA error: the resource allocation failed\n", True), ("E CUDA error: out of memory", True), ("error: unknown model architecture: 'x'", False)):

@@ -558,6 +558,11 @@ def tune(c, config):
         elif "quality" in bad: break   # the other settings draft or move layers in much the same way
     write_config(c, config); run_bench(config, "report")
 
+def library_prefix(server, libs):
+    """What a command needs in front to find libraries that aren't next to the server, such as CUDA's on Linux."""
+    folder = os.path.dirname(os.path.abspath(server)); far = [p for p in (libs or "").split(os.pathsep) if p and os.path.abspath(os.path.expanduser(p)) != folder]
+    return ["env", "LD_LIBRARY_PATH=" + os.pathsep.join(map(os.path.expanduser, far))] if far and sys.platform == "linux" else []   # "env" works in every shell
+
 def show_result(c, config):
     q = subprocess.list2cmdline if os.name == "nt" else __import__("shlex").join; T = c.get("tuning", {}); rows = recommend(c); w = next((r for r in rows if r["name"] == T.get("model")), rows[0])
     if not w["context"]: print("\nNo model found all the hidden codes, so none is recommended. See bench/results/REPORT.md."); return
@@ -571,7 +576,7 @@ def show_result(c, config):
     elif close := close_to_best(rows):
         print(f"{close[0]['name']} is close behind. Each test ran once, so compare them again with:\n  {q([sys.executable, os.path.join(BENCH, 'bench.py'), 'all', '--redo', '--models', w['name'] + ',' + close[0]['name'], '--config', config])}")
     m = c["models"][best]; args = [c["server"] if isinstance(c["server"], str) else c["server"][0], "-m", m["path"], *c["common_args"], *([] if "-ub" in m["args"] else ["-ub", "256"]), *m["args"], "-np", "1", "-c", str(w["context"]), "--host", "127.0.0.1", "--port", "8080"]
-    print("\nTo use it, run this and point your app at http://127.0.0.1:8080/v1:\n  " + q(args))
+    print("\nTo use it, run this and point your app at http://127.0.0.1:8080/v1:\n  " + q(library_prefix(args[0], c.get("library_path")) + args))
     if not T.get("best"): print("\nTo look for faster settings, run this again without --no-tune.")
 
 # ---------- main ----------
