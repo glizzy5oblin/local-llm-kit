@@ -29,12 +29,16 @@ def _run(tool, code, timeout):
 
 @functools.lru_cache(None)
 def tool():
-    """Name of the first sandbox that really works here, or None."""
-    for t in ("bwrap", "docker", "podman"):
+    """Name of the first sandbox that really works here, or None.
+    start.py sets LLMBENCH_SANDBOX to one answer for a whole run: a sandbox's name, or none. Then every model's quality is out of the same points."""
+    want = os.environ.get("LLMBENCH_SANDBOX")
+    if want == "none": return None
+    for t in [want] if want else ("bwrap", "docker", "podman"):
         if shutil.which(t):
             try:
                 if _run(t, "print('ok')", 300)[0]: return t   # 300 s: a container image may need downloading
             except OSError: pass
+    if want: raise RuntimeError(f"the coding tasks ran in {want} for the earlier models, but {want} isn't working now. Start it again, then run this again")
     return None
 
 def run(code, timeout=20): return _run(tool(), code, timeout)

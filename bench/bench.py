@@ -338,6 +338,7 @@ def check():
         if shutil.which("nvidia-smi"): print("note    in NVIDIA Control Panel, set 'CUDA - Sysmem Fallback Policy' to 'Prefer No Sysmem Fallback' (see README)")
     if sandbox.tool():
         f = quality.selftest(); say(not f, f"sandbox for coding tasks: {sandbox.tool()}" + (f", reference solutions failing: {f}" if f else ""))
+    elif os.environ.get("LLMBENCH_SANDBOX") == "none": print("note    the 10 coding tasks are skipped for this whole run, to match the models tested without them")
     else: print("note    no working sandbox (bwrap, docker or podman): the 10 coding tasks will be skipped")
     if CFG["quality"]["context_per_lane"] < 16384: print("note    quality.context_per_lane is under 16384, so long answers will be cut off and marked wrong")
     say(not healthy(), f"port {CFG['port']} is free"); return bad
@@ -354,6 +355,9 @@ if __name__ == "__main__":
     chosen = ARGS.models.split(",") if ARGS.models else list(CFG["models"])
     for m in chosen:
         if m not in CFG["models"]: sys.exit(f"Unknown model '{m}'. The config has: {', '.join(CFG['models'])}")
+    if ARGS.command in ("check", "all", "quality"):   # before any server starts
+        try: sandbox.tool()
+        except RuntimeError as e: sys.exit(f"Stopped: {e}.")
     if ARGS.command == "check": sys.exit(1 if check() else 0)
     if ARGS.command == "tune" and not ARGS.models: sys.exit("Name the model to tune: --models NAME")
     if ARGS.command != "report":

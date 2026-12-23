@@ -212,6 +212,26 @@ class Problems(unittest.TestCase):
             with mock.patch.object(shutil, "which", lambda t: t if t in found else None), mock.patch.object(start.sandbox, "_run", lambda *a: (works, "")), mock.patch.object(start.subprocess, "run", return_value=mock.Mock(returncode=0 if works else 1)): return start.sandbox_problem(system)
         self.assertIn("install Docker Desktop", check("win", [], False)); self.assertIn("bwrap", check("linux", [], False)); self.assertIn("docker is installed but not working", check("win", ["docker"], False)); self.assertIn("one of them", check("linux", ["bwrap", "podman"], False))
         for t in ("bwrap", "docker", "podman"): self.assertIsNone(check("linux", [t], True))
+        with mock.patch.object(shutil, "which", lambda t: t if t == "docker" else None), mock.patch.object(start.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="windows\n")):
+            self.assertIn("switch it to Linux containers", start.sandbox_problem("win"))   # docker info works in that mode, but python:3-slim can't run
+
+    def test_sandbox_is_kept_for_the_whole_run(self):
+        """Every model's quality has to be out of the same points, even if Docker is started or stopped during a run."""
+        def choose(done, now):   # done: model -> did its quality test include coding
+            c = dict(models={m: {} for m in done}); out = io.StringIO()
+            with mock.patch.object(start, "scores", lambda m: ({"code": [1, 10]} if done[m] else {"tools": [1, 18]}) if done[m] is not None else {}), mock.patch.object(start.sandbox, "tool", lambda: now), \
+                 mock.patch.object(start, "sandbox_problem", lambda s: "docker is installed but not working."), contextlib.redirect_stdout(out): return start.choose_sandbox(c, "config.json", "win"), out.getvalue()
+        self.assertEqual(choose(dict(a=None, b=None), "docker")[0], "docker"); self.assertEqual(choose(dict(a=None), None), ("none", "Checking the sandbox for the coding tasks. The first time, Docker or Podman downloads a small Python image.\nNote: the coding tasks will be skipped, because docker is installed but not working.\n"))
+        self.assertEqual(choose(dict(a=True, b=None), "docker")[0], "docker"); self.assertEqual(choose(dict(a=True, b=False), None)[0], "none")   # results from before this rule: nothing to keep
+        r, said = choose(dict(a=False, b=None), "docker"); self.assertEqual(r, "none"); self.assertIn("skipped for every model, because a was tested without them", said)
+        with self.assertRaises(SystemExit) as e: choose(dict(a=True, b=None), None)
+        self.assertIn("ran for a, but now docker is installed but not working.", str(e.exception.code))
+        tool = start.sandbox.tool; self.addCleanup(tool.cache_clear)
+        for want, works, result in (("none", True, None), ("docker", True, "docker")):
+            tool.cache_clear()
+            with mock.patch.dict(os.environ, LLMBENCH_SANDBOX=want), mock.patch.object(shutil, "which", lambda t: t), mock.patch.object(start.sandbox, "_run", lambda *a: (works, "")): self.assertEqual(tool(), result)
+        tool.cache_clear()
+        with mock.patch.dict(os.environ, LLMBENCH_SANDBOX="docker"), mock.patch.object(shutil, "which", lambda t: t), mock.patch.object(start.sandbox, "_run", lambda *a: (False, "")), self.assertRaises(RuntimeError): tool()
 
     def test_waits_are_timed_with_a_fine_clock(self):
         """time.time() can return the same value twice on Windows, which used to end in a division by zero."""

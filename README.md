@@ -243,7 +243,7 @@ GPU memory is read automatically on NVIDIA, on AMD under Linux, and on most card
 ### On Windows
 
 - **NVIDIA cards:** before testing, open NVIDIA Control Panel > Manage 3D settings and set **CUDA - Sysmem Fallback Policy** to **Prefer No Sysmem Fallback**. Otherwise, a model that's too big can spill into normal memory and run very slowly instead of failing. The tests warn you if they notice this.
-- **Coding tasks** need Docker Desktop, set to Linux containers. Without it, they are skipped.
+- **Coding tasks** need Docker Desktop, running and set to Linux containers. Without it, they are skipped. `start.py` tests it once before testing starts, and keeps that answer for the whole run so that every model's quality is out of the same points. If Docker stops partway through, `start.py` stops and asks you to start it again.
 - **Commands:** use `python` or `py` if `python3` isn't found.
 - **Paths:** use forward slashes in `config.json`, such as `C:/Users/me/models/model.gguf`.
 - **Sleep:** turn it off while the tests run.

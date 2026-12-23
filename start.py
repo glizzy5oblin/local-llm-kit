@@ -489,9 +489,11 @@ def close_to_best(rows):
     """Models whose lead or lag on the best one is within normal variation, fastest first."""
     w = rows[0]; return sorted((r for r in rows[1:] if r["context"] == w["context"] and abs(r["right"] - w["right"]) <= 1 and abs(r["quality"] - w["quality"]) <= 2), key=lambda r: r["seconds"])
 
+SANDBOX = None                                  # where the coding tasks run for this whole run, or "none": set by choose_sandbox()
+
 def run_bench(config, command, *models, redo=False):
     cmd = [sys.executable, os.path.join(BENCH, "bench.py"), command, "--config", config, *(["--models", ",".join(models)] if models else []), *(["--redo"] if redo else [])]
-    if subprocess.run(cmd).returncode: sys.exit(f"bench.py {command} stopped. Fix the problem above, then run this again.")
+    if subprocess.run(cmd, env=dict(os.environ, LLMBENCH_SANDBOX=SANDBOX) if SANDBOX else None).returncode: sys.exit(f"bench.py {command} stopped. Fix the problem above, then run this again.")
 
 def pick(c, config):
     """The model to tune. If two are close, both repeat the tests that vary, and the faster one wins if they are still close."""
@@ -626,6 +628,8 @@ def drivers():
     rows = run("nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader").splitlines() if shutil.which("nvidia-smi") else []
     return {l.rsplit(",", 1)[0].strip(): l.rsplit(",", 1)[1].strip() for l in rows if "," in l}
 
+def upper(text): return text[:1].upper() + text[1:]   # str.capitalize() would also lower "Docker Desktop"
+
 def scores(m):
     """Quality by category, from the latest run of each part: {"code": [6, 10], ...}."""
     s = {}
@@ -701,7 +705,7 @@ def full_report(c, config):
     L += ["## Failures, warnings and skipped tests", ""]; problems = []
     problems += [f"{m} didn't work when it was tried: {e}" for m, e in c.get("failed", {}).items()]
     no_code = [m for m in c["models"] if scores(m) and "code" not in scores(m)]
-    if no_code: problems.append("The coding tasks were skipped for " + ", ".join(no_code) + ", so their quality is out of fewer points. " + (sandbox_problem(hw["os"]) or "").capitalize())
+    if no_code: problems.append("The coding tasks were skipped for " + ", ".join(no_code) + ", so their quality is out of fewer points. " + upper(sandbox_problem(hw["os"]) or "a sandbox works now, so it didn't when they were tested, or they were skipped to match models tested earlier."))
     for m in names + abl:
         missing = [t for t in ("long", "lanes", "agent", "quality") if not any(k[:2] == (m, t) for k in history())]
         if missing: problems.append(f"{m}: {', '.join(missing)} not run")
@@ -739,14 +743,35 @@ def show_plan(ctx, plan, folder, fallback, have=None, gpu=0):
     if fallback: print("If a model doesn't work, a smaller version or another model is downloaded instead, as long as there is disk space.")
 
 def sandbox_problem(system):
-    """Why the coding tasks would be skipped, or None. Quick, and downloads nothing: bench.py check does the full test later."""
-    found = [t for t in ("bwrap", "docker", "podman") if shutil.which(t)]
+    """Why the coding tasks would be skipped, or None. Quick, and downloads nothing: choose_sandbox() does the full test later."""
+    found = [t for t in ("bwrap", "docker", "podman") if shutil.which(t)]; windows = False
     for t in found:
         try:
-            if sandbox._run(t, "print('ok')", 20)[0] if t == "bwrap" else not subprocess.run([t, "info"], capture_output=True, timeout=30).returncode: return None
+            if t == "bwrap":
+                if sandbox._run(t, "print('ok')", 20)[0]: return None
+                continue
+            p = subprocess.run([t, "info", *(["--format", "{{.OSType}}"] if t == "docker" else [])], capture_output=True, text=True, timeout=30)
+            if t == "docker" and not p.returncode and p.stdout.strip() == "windows": windows = True
+            elif not p.returncode: return None
         except (OSError, subprocess.TimeoutExpired): pass
+    if windows: return "Docker is set to Windows containers. To include them, switch it to Linux containers first: right-click the Docker icon in the taskbar."
     if found: return f"{' and '.join(found)} {'is' if len(found) == 1 else 'are'} installed but not working. To include them, start or repair {'it' if len(found) == 1 else 'one of them'} first."
     return "there is no sandbox to run model-written code in. To include them, " + ("install bubblewrap (bwrap), Docker or Podman first." if system == "linux" else "install Docker Desktop or Podman and start it first.")
+
+def choose_sandbox(c, config, system):
+    """Tests the sandbox once, as the coding tasks use it, and keeps that answer for the whole run, so that every model's quality is out of the same points."""
+    tested = [m for m in c["models"] if scores(m)]; coded = [m for m in tested if "code" in scores(m)]
+    print("Checking the sandbox for the coding tasks. The first time, Docker or Podman downloads a small Python image.", flush=True)
+    now = sandbox.tool()
+    if tested and not coded:
+        if now: print(f"Note: the coding tasks are skipped for every model, because {', '.join(tested)} {'was' if len(tested) == 1 else 'were'} tested without them. "
+                      f"To add them for all, run `python3 bench/bench.py quality --redo --config {config}`, then this again.")
+        return "none"
+    if coded and len(coded) == len(tested) and not now:
+        sys.exit(f"The coding tasks ran for {', '.join(coded)}, but now {sandbox_problem(system) or 'the sandbox test fails. Run python3 bench/bench.py check to see why.'} "
+                 "Then run this again, so that every model's quality is out of the same points.")
+    if not now: print("Note: the coding tasks will be skipped, because " + (sandbox_problem(system) or "the sandbox test failed. Run python3 bench/bench.py check to see why."))
+    return now or "none"
 
 def before_testing(system):
     """Things to put right before leaving the computer alone for hours."""
@@ -825,6 +850,7 @@ def main(argv=None):
     if a.try_only: return 0
     each = [hours(c, r) for r in c.get("tried", {}).values()]; h = sum(each) + (0 if a.no_tune else max(each, default=0) + .5)   # tuning: up to 20 short tests, then every test once more
     print(f"Testing them now{'' if a.no_tune else ', then tuning the best one'}. Very rough estimate: {max(1, round(h))} hour{'s' * (round(h) > 1)}. You can stop with Ctrl+C and run this again to carry on.\n", flush=True)
+    global SANDBOX; SANDBOX = choose_sandbox(c, config, {"Windows": "win", "Darwin": "macos"}.get(platform.system(), "linux"))
     run_bench(config, "check"); run_bench(config, "all", *untuned(c)); bench.CFG.clear(); bench.CFG.update(c)
     if not a.no_tune: tune(c, config)
     show_result(c, config)
