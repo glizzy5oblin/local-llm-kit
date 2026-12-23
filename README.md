@@ -16,6 +16,8 @@ python3 start.py
 
 It shows what it found and which models it wants to try, and asks before downloading anything. To see the plan without starting, use `python3 start.py --plan`.
 
+When it finishes, it also writes `bench/results/FULL-REPORT.md`. This has the hardware, the llama.cpp build, why the winner won, every tuning setup tried and whether it was kept, the results before and after tuning, the failures, and every table from `REPORT.md`. Folders under your home folder, the computer's name, network addresses and keys are left out. To write it again from the results so far, for example after testing an abliterated version as in step 7 of PROMPT.md, run `python3 start.py --report`. start.py doesn't do that optional step itself.
+
 **Or use a coding agent.** Start one that can run terminal commands in that folder and tell it: *Read PROMPT.md and follow it.* It can also run the winner as a service and connect your AI app.
 
 **Set aside plenty of time and disk space.** Models are often 5 to 25 GB each, and testing takes from a few hours to a day. A shorter list is quicker.
@@ -53,7 +55,7 @@ The model list will age. To add a model, copy an entry in `bench/models.json`; t
 | `quality` | 54 tasks: coding, tool use, reasoning, instructions and a long document | How good the answers are |
 | `tune` | Compares speed settings on the winning model | Which settings are worth using |
 
-Results go into one report, `bench/results/REPORT.md`.
+Results go into one report, `bench/results/REPORT.md`. `start.py` adds a full report next to it, `FULL-REPORT.md`.
 
 ## Example: five models on a 12 GB card
 
@@ -236,7 +238,7 @@ If it's interrupted, run the same command again and it carries on where it stopp
 
 `start.py` is newer. It has done everything, from picking models to testing the tuned winner, on Linux with an RTX 3060. It has also picked, downloaded and tried real models on Linux without a graphics card. Its detection and model choice are also tested with simulated cards from 4 to 96 GB. It hasn't yet been tried with a real AMD or Intel card, or with real models on Windows or a Mac.
 
-GPU memory is read automatically on NVIDIA, on AMD under Linux, and on most cards under Windows. Elsewhere, use your system's own tool. Reports from other hardware are welcome as issues.
+GPU memory is read automatically on NVIDIA, on AMD under Linux, and on most cards under Windows. Elsewhere, use your system's own tool. Reports from other hardware are welcome as issues: `bench/results/FULL-REPORT.md` is ready to paste once you have read it.
 
 ### On Windows
 

@@ -321,6 +321,15 @@ class WholeRun(unittest.TestCase):
         self.assertIn("invalid argument", first); self.assertIn("Best model here: ", first); self.assertIn("--port 8080", first)
         for t in (first, out.getvalue()[len(first):]): self.assertIn("Turn off automatic sleep", t)
         self.assertIn("Continuing with the models chosen earlier", out.getvalue()[len(first):]); self.assertTrue(os.path.exists(os.path.join(b, "results", "REPORT.md")))
+        with open(os.path.join(b, "results", "FULL-REPORT.md"), encoding="utf-8") as f: full = f.read()
+        for h in ("## This computer", "## Which model won", "## How the winner was tuned", "## Final command", "## Settings used for each model", "## Abliterated version", "## Failures, warnings and skipped tests", "### Summary", "### Tuning"): self.assertIn(h, full)
+        self.assertIn(f"`-t 4` ({T['best']}): kept", full); self.assertIn("Before and after, on every test", full); self.assertIn("Not tested. This step is optional", full)
+        c["models"][T["model"] + "-abliterated"] = dict(c["models"][T["best"]]); start.write_config(c, os.path.join(b, "config.json"))   # as PROMPT.md step 7 adds it
+        self.assertNotIn(T["model"] + "-abliterated", start.untuned(c))
+        with mock.patch.multiple(start, BENCH=b, detect=lambda: dict(hw)), mock.patch.object(start.bench, "OUT", os.path.join(b, "results")), contextlib.redirect_stdout(out):
+            start.run_bench(os.path.join(b, "config.json"), "long", T["model"] + "-abliterated"); self.assertEqual(start.main(["--report"]), 0)
+        with open(os.path.join(b, "results", "FULL-REPORT.md"), encoding="utf-8") as f: full = f.read()
+        self.assertIn(f"{T['model']}-abliterated against {T['best']}:", full); self.assertIn("Refusals: not checked", full); self.assertIn("abliterated, added by hand", full)
 
     def test_busy_card(self):
         """A card filled by another program must not turn into a CPU plan, and nothing may be downloaded."""
@@ -333,6 +342,17 @@ class WholeRun(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "Close them"): start.main(["--yes"])
         t = out.getvalue(); self.assertIn("0.7 GB free", t); self.assertIn("llama-server (11554 MiB)", t); self.assertIn("run on the graphics card", t); self.assertNotIn("run on the CPU", t)
         self.assertEqual(start.busy_cards(dict(gpus=[card(12288, 900), card(0, 0, "intel", True)])), [])
+
+    def test_report_leaves_out_personal_details(self):
+        home = os.path.expanduser("~"); host = start.socket.gethostname().split(".")[0]
+        t = start.scrub(f"{home}/models/a.gguf on {host} at 192.168.1.20:8080, 127.0.0.1:8080, log 0.01.189.097 E, version 1.1.1, key hf_{'x' * 30}")
+        self.assertNotIn(home, t); self.assertIn("~/models/a.gguf", t); self.assertIn("ADDRESS:8080", t); self.assertIn("127.0.0.1:8080", t); self.assertIn("0.01.189.097", t); self.assertIn("1.1.1", t); self.assertIn("key KEY", t)
+        if len(host) > 2 and host.lower() != "localhost": self.assertNotIn(host, t)
+        user = __import__("getpass").getuser(); self.assertEqual(start.scrub(f"/mnt/{user}/x"), "/mnt/USER/x")
+
+    def test_report_needs_results(self):
+        empty = tempfile.mkdtemp(prefix="kit-test-"); self.addCleanup(shutil.rmtree, empty, True)
+        with mock.patch.object(start, "BENCH", empty), self.assertRaisesRegex(SystemExit, "no results"): start.main(["--report"])
 
     def test_nothing_happens_without_consent(self):
         with mock.patch.object(sys, "stdin", io.StringIO("")), contextlib.redirect_stdout(io.StringIO()): self.assertFalse(start.ask("?", False)); self.assertTrue(start.ask("?", True))

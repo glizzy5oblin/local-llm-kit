@@ -4,6 +4,7 @@ Python 3.10+, no packages needed. It shows its plan and asks before downloading 
 
   python3 start.py            do everything
   python3 start.py --plan     only show the hardware and the plan
+  python3 start.py --report   write bench/results/FULL-REPORT.md again from the results so far
 
 If it is interrupted, run the same command again: it carries on where it stopped. Use --new to choose models again.
 """
@@ -419,7 +420,7 @@ SHAS = {}
 
 def try_all(plan, reserves, files, hw, ctx, c, folder, config, engine):
     """Downloads and tries models until enough of them work. Returns {name: measurements}."""
-    want = len(plan); queue = [dict(e, retries=0, smaller=0) for e in plan + reserves]; good, slow, seen = {}, {}, set(); floor = 3 if hw["gpu"] else 1.5
+    want = len(plan); queue = [dict(e, retries=0, smaller=0) for e in plan + reserves]; good, slow, seen, failed = {}, {}, set(), {}; floor = 3 if hw["gpu"] else 1.5
     while queue and len(good) < want:
         e = queue.pop(0); name = e["name"]
         if (name, e["moved"]) in seen or name in good: continue
@@ -438,15 +439,15 @@ def try_all(plan, reserves, files, hw, ctx, c, folder, config, engine):
                 engine[:] = other; bench.CFG.update(server=other[0], library_path=other[1]); c.update(server=other[0], library_path=other[1]); err, r = try_model(name, ctx, bool(hw["gpu"]))
         setup = bench.CFG["models"].pop(name)
         if err:
-            print("   didn't work:", err)
+            print("   didn't work:", err); failed[name] = err
             step = next_step(e, files[e["model"]["name"]], hw, ctx) if re.search(MEMORY_ERROR, err, re.I) else None
             if step: queue.insert(0, step)
             continue
         print(f"   works: reads {r['read']:.0f} and writes {r['write']:.1f} tokens per second" + ("" if r["tools"] else "; it didn't use a tool when asked"), flush=True)
         if r["write"] < floor: print("   set aside: too slow to be useful"); slow[name] = (setup, r); continue
-        good[name] = (setup, r)
+        good[name] = (setup, r); failed.pop(name, None)
     if not good and slow: print("Every model is slow here, so the fastest one is used."); k = max(slow, key=lambda n: slow[n][1]["write"]); good[k] = slow[k]
-    c["models"] = {k: s for k, (s, _) in good.items()}; c["tried"] = {k: r for k, (_, r) in good.items()}
+    c["models"] = {k: s for k, (s, _) in good.items()}; c["tried"] = {k: r for k, (_, r) in good.items()}; c["failed"] = failed
     if good: write_config(c, config)
     return c["tried"]
 
@@ -478,7 +479,7 @@ def summary(m):
                 write=top.get("write_tps", 0), read=top.get("read_tps", 0), seconds=tuning.seconds(top.get("read_tps"), top.get("write_tps")), passed={r["setup"] for r in good},
                 runs=min(len(done), *map(len, scores.values())), quality_runs=min(map(len, scores.values())), error=next((r["error"] for r in [*longs.values(), *agent[-1:], *(H[m, "quality", s][-1] for s in scores if (m, "quality", s) in H)] if r.get("error")), None))
 
-def untuned(c): return [m for m, s in c["models"].items() if not s.get("tuned_from")]
+def untuned(c): return [m for m, s in c["models"].items() if not s.get("tuned_from") and not m.endswith("-abliterated")]   # abliterated versions are added by hand (PROMPT.md, step 7)
 
 def recommend(c):
     """Best model first, using the order in PROMPT.md: codes found, agent job, quality, writing speed."""
@@ -553,7 +554,7 @@ def tune(c, config):
         if (r["gpu"] or 0) >= limit: continue   # more memory than a setup that already ran out of it
         left -= 1; best = T.pop("best"); new, bad = check_settings(c, config, name, args); T["best"] = best
         if not bad: T["best"] = new; break
-        print(f"\nNot using these settings: {bad}", flush=True)
+        print(f"\nNot using these settings: {bad}", flush=True); T.setdefault("rejected", {})[new] = bad
         if re.search(MEMORY_ERROR, bad, re.I) and r["gpu"]: limit = r["gpu"]
         elif "quality" in bad: break   # the other settings draft or move layers in much the same way
     write_config(c, config); run_bench(config, "report")
@@ -563,8 +564,14 @@ def library_prefix(server, libs):
     folder = os.path.dirname(os.path.abspath(server)); far = [p for p in (libs or "").split(os.pathsep) if p and os.path.abspath(os.path.expanduser(p)) != folder]
     return ["env", "LD_LIBRARY_PATH=" + os.pathsep.join(map(os.path.expanduser, far))] if far and sys.platform == "linux" else []   # "env" works in every shell
 
+def final_command(c, best, context):
+    m = c["models"][best]; args = [c["server"] if isinstance(c["server"], str) else c["server"][0], "-m", m["path"], *c["common_args"], *([] if "-ub" in m["args"] else ["-ub", "256"]), *m["args"], "-np", "1", "-c", str(context), "--host", "127.0.0.1", "--port", "8080"]
+    return library_prefix(args[0], c.get("library_path")) + args
+
+def quote(args): return subprocess.list2cmdline(args) if os.name == "nt" else __import__("shlex").join(args)
+
 def show_result(c, config):
-    q = subprocess.list2cmdline if os.name == "nt" else __import__("shlex").join; T = c.get("tuning", {}); rows = recommend(c); w = next((r for r in rows if r["name"] == T.get("model")), rows[0])
+    q = quote; T = c.get("tuning", {}); rows = recommend(c); w = next((r for r in rows if r["name"] == T.get("model")), rows[0])
     if not w["context"]: print("\nNo model found all the hidden codes, so none is recommended. See bench/results/REPORT.md."); return
     print(f"\nBest model here: {w['name']}. It passed a {w['context']}-token chat at {w['write']} tokens per second, got {w['right']:g} agent files right and scored {w['quality']:g}/{w['tasks']}.")
     best = T.get("best", w["name"])
@@ -575,9 +582,143 @@ def show_result(c, config):
     elif T.get("best"): print("\nNo other settings were clearly better, so it is used as it is.")
     elif close := close_to_best(rows):
         print(f"{close[0]['name']} is close behind. Each test ran once, so compare them again with:\n  {q([sys.executable, os.path.join(BENCH, 'bench.py'), 'all', '--redo', '--models', w['name'] + ',' + close[0]['name'], '--config', config])}")
-    m = c["models"][best]; args = [c["server"] if isinstance(c["server"], str) else c["server"][0], "-m", m["path"], *c["common_args"], *([] if "-ub" in m["args"] else ["-ub", "256"]), *m["args"], "-np", "1", "-c", str(w["context"]), "--host", "127.0.0.1", "--port", "8080"]
-    print("\nTo use it, run this and point your app at http://127.0.0.1:8080/v1:\n  " + q(library_prefix(args[0], c.get("library_path")) + args))
+    print("\nTo use it, run this and point your app at http://127.0.0.1:8080/v1:\n  " + q(final_command(c, best, w["context"])))
     if not T.get("best"): print("\nTo look for faster settings, run this again without --no-tune.")
+
+# ---------- the full report ----------
+CATEGORIES = (("code", "Coding"), ("tools", "Tools"), ("reason", "Reasoning"), ("instruct", "Instructions"), ("long", "Long document"))
+
+def scrub(text):
+    """Takes out what identifies the person or the computer: the home folder, the user name in paths, the computer's name, network addresses and keys."""
+    home = os.path.expanduser("~")
+    if len(home) > 3: text = re.sub(re.escape(home), "~", text, flags=re.I if os.name == "nt" else 0)
+    try: user = __import__("getpass").getuser()
+    except Exception: user = ""
+    if user: text = re.sub(r"(?<=[/\\])" + re.escape(user) + r"(?=[/\\])", "USER", text, flags=re.I)
+    host = socket.gethostname().split(".")[0]
+    if len(host) > 2 and host.lower() != "localhost": text = re.sub(r"\b" + re.escape(host) + r"\b", "COMPUTER", text, flags=re.I)
+    o = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"   # no leading zeros, so llama.cpp's log times such as 0.01.189.097 stay
+    text = re.sub(rf"(?<![\d.])(?!127\.0\.0\.1(?![\d.]))(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]\d?)(?:\.{o}){{3}}(?![\d.]*\d)", "ADDRESS", text)
+    return re.sub(r"\b(?:hf|ghp|gho|github_pat|sk)_[A-Za-z0-9_-]{16,}", "KEY", text)
+
+def engine_info(c):
+    """llama.cpp's build and backend as text, such as "build 13171 (commit 88405c1af), CUDA 13.5"."""
+    server = c["server"] if isinstance(c["server"], str) else None; libs = c.get("library_path") or ""; out = ""
+    if server:
+        env = dict(os.environ)
+        if libs and sys.platform == "linux": env["LD_LIBRARY_PATH"] = os.pathsep.join([*map(os.path.expanduser, libs.split(os.pathsep)), env.get("LD_LIBRARY_PATH", "")])
+        try: p = subprocess.run([server, "--version"], capture_output=True, text=True, errors="replace", timeout=60, env=env); out = p.stdout + p.stderr
+        except (OSError, subprocess.TimeoutExpired): pass
+    v = re.search(r"\(build (\d+), commit (\w+)\)|^version: (\d+) \((\w+)\)", out, re.M)
+    build = f"build {v[1] or v[3]} (commit {v[2] or v[4]})" if v else "build unknown"
+    where = (str(server) + os.pathsep + libs).lower(); cuda = re.search(r"cuda-(\d+\.\d+)", where)
+    backend = (f"CUDA {cuda[1]}" if cuda else "CUDA" if "cuda" in where else "Vulkan" if "vulkan" in where else "ROCm" if "rocm" in where or "hip" in where else "SYCL" if "sycl" in where
+               else "Metal" if "macos" in where else "CPU" if "cpu" in where else "built or installed separately")
+    return f"{build}, {backend}"
+
+def cpu_name():
+    if sys.platform == "darwin": return run("sysctl", "-n", "machdep.cpu.brand_string").strip()
+    m = re.search(r"^model name\s*:\s*(.+)$", read("/proc/cpuinfo"), re.M)
+    return m[1].strip() if m else platform.processor() or platform.machine()
+
+def drivers():
+    """{card name: driver version}, for NVIDIA cards."""
+    rows = run("nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader").splitlines() if shutil.which("nvidia-smi") else []
+    return {l.rsplit(",", 1)[0].strip(): l.rsplit(",", 1)[1].strip() for l in rows if "," in l}
+
+def scores(m):
+    """Quality by category, from the latest run of each part: {"code": [6, 10], ...}."""
+    s = {}
+    for (a, t, _), rs in history().items():
+        if a == m and t == "quality" and rs[-1].get("score"): s.update(rs[-1]["score"])
+    return s
+
+def compare(names, heads):
+    """Markdown lines: the main results of some models side by side."""
+    S = [summary(n) for n in names]; Q = [scores(n) for n in names]
+    rows = [["Longest chat with all three codes found", *(f"{s['context']} tokens" if s["context"] else "none" for s in S)],
+            ["Writing at that length (tokens/s)", *(f"{s['write']:.1f}" for s in S)], ["Reading at that length (tokens/s)", *(f"{s['read']:.0f}" for s in S)],
+            ["Agent job: files right", *(f"{s['right']:g}" for s in S)], ["Agent job: bug fixed", *(f"{s['fixed']:.0%} of runs" for s in S)], ["Agent job: time (s)", *(f"{s['agent_s']:.0f}" for s in S)],
+            ["Quality", *(f"{s['quality']:g}/{s['tasks']}" if s["tasks"] else "not run" for s in S)], *([label, *(f"{q[k][0]}/{q[k][1]}" if k in q else "not run" for q in Q)] for k, label in CATEGORIES),
+            ["Runs averaged (agent and quality)", *(str(s["runs"]) for s in S)], ["Problem", *(s["error"] or "" for s in S)]]
+    return bench.table(["", *heads], rows)
+
+def full_report(c, config):
+    """Writes bench/results/FULL-REPORT.md, laid out like the reports in examples/. It only reads results, so it can be written again at any time."""
+    run_bench(config, "report"); T = c.get("tuning", {}); names = untuned(c); rows = recommend(c) if names else []; hw = detect(); drv = drivers()
+    L = ["# Local model test results: full report", "", f"Written by start.py on {time.strftime('%Y-%m-%d')}. Folders under the home folder are shown as `~`, and the computer's name, network addresses and keys are taken out. Read it before sharing it anyway.", "",
+         "## This computer", "", f"- System: {platform.platform()}, {hw['arch']}", f"- CPU: {cpu_name()}, {hw['threads']} threads", f"- RAM: {hw['ram'] / 1024:.1f} GB"]
+    for g in hw["gpus"]: L.append(f"- Graphics: {g['name']}" + (", shares the computer's memory" if g["shared"] else f", {g['total'] / 1024:.1f} GB") + (f", driver {drv[g['name']]}" if g["name"] in drv else ""))
+    gpu = c["common_args"][c["common_args"].index("-ngl") + 1] != "0" if "-ngl" in c["common_args"] else True
+    L += [f"- llama.cpp: {engine_info(c)}", f"- Models ran on the {'graphics card' if gpu else 'CPU'}, with chats of up to {c.get('target_context', '?')} tokens",
+          f"- Settings every model used: `{' '.join(c['common_args'])}`", *(f"- Note: {n}" for n in hw["notes"]), ""]
+
+    L += ["## Which model won", ""]
+    w = next((r for r in rows if r["name"] == T.get("model")), rows[0] if rows else None)
+    if not w or not w["context"]: L += ["No model found all three hidden codes in any chat, so none is recommended.", ""]
+    else:
+        L += ["start.py ranks models by the longest chat in which all three hidden codes were found, then the agent job (files right, plus the bug fixed), then quality, then writing speed.", ""]
+        L += bench.table(["Rank", "Model", "Longest chat passed", "Agent files right", "Bug fixed", "Quality", "Writing (tokens/s)", "Runs"],
+                         [[i + 1, r["name"], r["context"] or "none", f"{r['right']:g}", f"{r['fixed']:.0%}", f"{r['quality']:g}/{r['tasks']}", f"{r['write']:.1f}", r["runs"]] for i, r in enumerate(rows)])
+        close = [r for r in close_to_best(rows) if r["name"] != w["name"]] if rows[0]["name"] == w["name"] else [rows[0]]
+        if w["name"] != rows[0]["name"]: L.append(f"{w['name']} was chosen over {rows[0]['name']}: they were within normal variation (agent job within 1 file, quality within 2 points), and {w['name']} was more than 5% faster over all the tests.")
+        elif close:
+            r = close[0]; L.append(f"{w['name']} won, but {r['name']} is within normal variation: {w['quality'] - r['quality']:+g} quality points and {w['right'] - r['right']:+g} agent files for the winner, "
+                                   f"which writes at {w['write']:.1f} tokens/s against {r['write']:.1f}. " + ("Their agent and quality tests were repeated, and the results above are averages." if min(w["runs"], r["runs"]) > 1 else "Each test ran once."))
+        elif len(rows) > 1:
+            r = rows[1]; L.append(f"{w['name']} won clearly. Next was {r['name']}, with a {r['context'] or 'no'}-token chat passed, {r['right']:g} agent files right and {r['quality']:g}/{r['tasks']} on quality.")
+        L.append("")
+
+        L += ["## How the winner was tuned", ""]; best = T.get("best", w["name"])
+        if not T.get("model"): L += ["start.py didn't tune it: it ran with --no-tune, or the tests were run without it.", ""]
+        else:
+            tried = sorted({s for (m, t, s), rs in history().items() if m == T["model"] and t == "tune" and rs[-1]["time"] >= T.get("since", "")})
+            L += [(f"start.py measured {len(tried)} setups for {T['model']} (all of them are in the Tuning table at the end), then tested the most promising with every test:" if tried else f"Settings tested on {T['model']} with every test:"), ""]
+            for new, args in T.get("checked", {}).items():
+                why = "kept" if new == T.get("best") else "not kept: " + T["rejected"][new] if new in T.get("rejected", {}) else "still being tested" if "best" not in T else "not kept (the reason wasn't recorded)"
+                L.append(f"- `{' '.join(args)}` ({new}): {why}")
+            if not T.get("checked"): L.append("- none of them was worth testing further")
+            L.append("")
+            if "best" not in T: L += ["Tuning hasn't finished. Run start.py again to carry on.", ""]
+            elif best != w["name"]: L += [f"The tuned version, {best}, added `{' '.join(T['checked'][best])}`. Before and after, on every test:", ""] + compare([w["name"], best], ["Untuned", "Tuned"])
+            else: L += ["No setting was clearly better, so the model is used as it is.", ""]
+        L += ["## Final command", "", "Point apps at http://127.0.0.1:8080/v1:", "", "```", quote(final_command(c, best, w["context"])), "```", ""]
+
+    L += ["## Settings used for each model", ""] + bench.table(["Model", "File", "Download", "Settings added", "Note"],
+        [[m, os.path.basename(s["path"]), (lambda f: f"{sum(map(os.path.getsize, f)) / 1e9:.1f} GB" if f else "not found")([x for x in bench.shards(s["path"]) if os.path.exists(x)]),
+          " ".join(s["args"]) or "none", "abliterated, added by hand" if m.endswith("-abliterated") else f"tuned from {s['tuned_from']}" if s.get("tuned_from") else ""] for m, s in c["models"].items()])
+
+    L += ["## Abliterated version", ""]; abl = [m for m in c["models"] if m.endswith("-abliterated")]
+    if not abl: L += ["Not tested. This step is optional, and start.py doesn't do it, because the file comes from a community uploader you choose yourself (PROMPT.md, step 7). "
+                      "To include it, add the model to bench/config.json as NAME-abliterated, run `python3 bench/bench.py all --models NAME-abliterated`, then `python3 start.py --report`.", ""]
+    for a in abl:
+        base = a[: -len("-abliterated")]; ref = next((x for x in (T.get("best") if T.get("model") == base else None, base + "-tuned", base) if x and x in c["models"]), None)
+        if not ref: L += [f"{a}: no original named {base} to compare it with.", ""]; continue
+        L += [f"{a} against {ref}:", ""] + compare([ref, a], ["Original", "Abliterated"])
+        if "draft-mtp" in c["models"][ref]["args"] and "draft-mtp" not in c["models"][a]["args"]: L += ["The original uses MTP drafting and the abliterated version doesn't, so their speeds can't be compared directly.", ""]
+    if abl: L += ["Refusals: " + ("see bench/results/refusals.md. It isn't copied here because it holds the prompts and replies." if os.path.exists(os.path.join(bench.OUT, "refusals.md")) else "not checked. There is no bench/results/refusals.md."), ""]
+
+    L += ["## Failures, warnings and skipped tests", ""]; problems = []
+    problems += [f"{m} didn't work when it was tried: {e}" for m, e in c.get("failed", {}).items()]
+    no_code = [m for m in c["models"] if scores(m) and "code" not in scores(m)]
+    if no_code: problems.append("The coding tasks were skipped for " + ", ".join(no_code) + ", so their quality is out of fewer points. " + (sandbox_problem(hw["os"]) or "").capitalize())
+    for m in names + abl:
+        missing = [t for t in ("long", "lanes", "agent", "quality") if not any(k[:2] == (m, t) for k in history())]
+        if missing: problems.append(f"{m}: {', '.join(missing)} not run")
+    for (m, t, s), rs in history().items():
+        for r in rs[-1:]:
+            if r.get("error") or r.get("note"): problems.append(f"{m}, {t} {s}: {r.get('error') or r.get('note')}")
+    L += [f"- {p}" for p in problems] or ["None."]; L.append("")
+
+    with open(os.path.join(bench.OUT, "REPORT.md"), encoding="utf-8") as f: rep = f.read().splitlines()
+    start_at = next((i for i, l in enumerate(rep) if l.startswith("## ")), len(rep))
+    L += ["## All results", "", "Copied in full from REPORT.md.", ""] + ["#" + l if l.startswith("## ") else l for l in rep[start_at:]]
+    p = os.path.join(bench.OUT, "FULL-REPORT.md")
+    with open(p, "w", encoding="utf-8") as f: f.write(scrub("\n".join(L)).rstrip() + "\n")
+    try: shown = os.path.relpath(p, ROOT)
+    except ValueError: shown = p   # another drive on Windows
+    print(f"\nThe full report is in {shown}. Read it before sharing it. If you agree to share it, the kit's author welcomes it as a GitHub issue.")
+    return p
 
 # ---------- main ----------
 def show_hardware(hw):
@@ -626,13 +767,17 @@ def main(argv=None):
     ap.add_argument("--no-tune", action="store_true", help="stop after comparing the models, without looking for faster settings")
     ap.add_argument("--folder", default="~/local-llm", help="where engines and models go (default ~/local-llm)")
     ap.add_argument("--gpu-memory", type=float, metavar="GB", help="usable GPU memory, if it's detected wrongly; 0 means use the CPU")
-    ap.add_argument("--server", help="use this llama-server instead of downloading one"); a = ap.parse_args(argv)
+    ap.add_argument("--server", help="use this llama-server instead of downloading one")
+    ap.add_argument("--report", action="store_true", help="only write bench/results/FULL-REPORT.md again, from the results so far"); a = ap.parse_args(argv)
     if a.count < 1: ap.error("--count must be at least 1")
     sys.stdout.reconfigure(errors="replace"); folder = os.path.abspath(os.path.expanduser(a.folder)); config = os.path.join(BENCH, "config.json"); c = None
     if os.path.exists(config):
         try:
             with open(config, encoding="utf-8") as f: c = json.load(f)
         except ValueError: c = {}
+    if a.report:
+        if not (c and c.get("models")): sys.exit("There are no results to report yet. Run start.py first.")
+        full_report(c, config); return 0
     if c and c.get("made_by") == "start.py" and c.get("models") and not (a.new or a.plan):
         print("Continuing with the models chosen earlier:", ", ".join(untuned(c)), "(use --new to choose again)")
         if not a.try_only: before_testing({"Windows": "win", "Darwin": "macos"}.get(platform.system(), "linux"))
@@ -682,7 +827,10 @@ def main(argv=None):
     print(f"Testing them now{'' if a.no_tune else ', then tuning the best one'}. Very rough estimate: {max(1, round(h))} hour{'s' * (round(h) > 1)}. You can stop with Ctrl+C and run this again to carry on.\n", flush=True)
     run_bench(config, "check"); run_bench(config, "all", *untuned(c)); bench.CFG.clear(); bench.CFG.update(c)
     if not a.no_tune: tune(c, config)
-    show_result(c, config); return 0
+    show_result(c, config)
+    try: full_report(c, config)
+    except (OSError, ValueError, KeyError, IndexError) as e: print(f"\nCouldn't write the full report ({e!r}). The results are safe: try again with --report.")
+    return 0
 
 if __name__ == "__main__":
     try: sys.exit(main())
