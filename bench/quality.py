@@ -70,7 +70,7 @@ def run(chat, save, lanes, long_tokens=None):
     for r in res:
         s = score.setdefault(r["cat"], [0, 0]); s[0] += r["ok"]; s[1] += 1
     return dict(score=score, cut_off=sum(r["fin"] == "length" for r in res), errors=sum(bool(r["err"]) for r in res),
-                failed=[f"{r['cat']}/{r['id']}" for r in res if not r["ok"]])
+                failed=[f"{r['cat']}/{r['id']}" for r in res if not r["ok"]], **({"sandbox": sandbox.tool()} if "code" in score else {}))
 
 def selftest():
     """Checks the coding tasks against their own reference solutions."""

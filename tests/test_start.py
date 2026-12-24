@@ -224,6 +224,8 @@ class Problems(unittest.TestCase):
         self.assertEqual(choose(dict(a=None, b=None), "docker")[0], "docker"); self.assertEqual(choose(dict(a=None), None), ("none", "Checking the sandbox for the coding tasks. The first time, Docker or Podman downloads a small Python image.\nNote: the coding tasks will be skipped, because docker is installed but not working.\n"))
         self.assertEqual(choose(dict(a=True, b=None), "docker")[0], "docker"); self.assertEqual(choose(dict(a=True, b=False), None)[0], "none")   # results from before this rule: nothing to keep
         r, said = choose(dict(a=False, b=None), "docker"); self.assertEqual(r, "none"); self.assertIn("skipped for every model, because a was tested without them", said)
+        self.assertNotIn(start.sandbox.ALLOW, said)
+        r, said = choose(dict(a=False, b=None), start.sandbox.UNSAFE); self.assertEqual(r, "none"); self.assertIn(f"{start.sandbox.ALLOW} set to 1", said)   # bench.py has no flag for it
         with self.assertRaises(SystemExit) as e: choose(dict(a=True, b=None), None)
         self.assertIn("ran for a, but now docker is installed but not working.", str(e.exception.code))
         tool = start.sandbox.tool; self.addCleanup(tool.cache_clear)
@@ -232,6 +234,36 @@ class Problems(unittest.TestCase):
             with mock.patch.dict(os.environ, LLMBENCH_SANDBOX=want), mock.patch.object(shutil, "which", lambda t: t), mock.patch.object(start.sandbox, "_run", lambda *a: (works, "")): self.assertEqual(tool(), result)
         tool.cache_clear()
         with mock.patch.dict(os.environ, LLMBENCH_SANDBOX="docker"), mock.patch.object(shutil, "which", lambda t: t), mock.patch.object(start.sandbox, "_run", lambda *a: (False, "")), self.assertRaises(RuntimeError): tool()
+
+    def test_unsafe_local_is_only_used_when_allowed(self):
+        """Running model-written code with no sandbox is never picked on its own, and a real sandbox still wins when it is allowed."""
+        tool = start.sandbox.tool; self.addCleanup(tool.cache_clear); U = start.sandbox.UNSAFE
+        def pick(found, env, works=lambda t: True):
+            tool.cache_clear(); tried = []
+            def run(t, *a): tried.append(t); return works(t), ""
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(shutil, "which", lambda t: t if t in found else None), mock.patch.object(start.sandbox, "_run", run), \
+                 contextlib.redirect_stderr(io.StringIO()) as err:
+                for k in ("LLMBENCH_SANDBOX", start.sandbox.ALLOW):
+                    if k not in env: os.environ.pop(k, None)
+                return tool(), tried, err.getvalue()
+        r, tried, _ = pick([], {}); self.assertIsNone(r); self.assertNotIn(U, tried)
+        r, tried, _ = pick(["docker"], {}, lambda t: False); self.assertIsNone(r); self.assertNotIn(U, tried)
+        r, _, err = pick([], {start.sandbox.ALLOW: "1"}); self.assertEqual(r, U); self.assertIn("WARNING: no sandbox", err)
+        self.assertEqual(pick(["bwrap"], {start.sandbox.ALLOW: "1"})[0], "bwrap")
+        r, tried, _ = pick(["docker"], {start.sandbox.ALLOW: "1"}, lambda t: t == U); self.assertEqual((r, tried), (U, ["docker", U]))   # only once Docker fails
+        self.assertEqual(pick([], {start.sandbox.ALLOW: "0"})[0], None)
+        self.assertEqual(pick(["bwrap"], {"LLMBENCH_SANDBOX": U})[:2], (U, [U]))   # start.py pinned it for the whole run
+        with self.assertRaises(RuntimeError): pick([], {"LLMBENCH_SANDBOX": U}, lambda t: False)
+
+    def test_unsafe_local_flag(self):
+        with mock.patch.object(shutil, "which", lambda t: None), mock.patch.dict(os.environ, clear=False):
+            os.environ.pop(start.sandbox.ALLOW, None); os.environ.pop("LLMBENCH_SANDBOX", None)
+            self.assertIn("--unsafe-local-code", start.sandbox_problem("win"))
+            os.environ[start.sandbox.ALLOW] = "1"; self.assertIsNone(start.sandbox_problem("win"))
+        with mock.patch.dict(os.environ, clear=False), mock.patch.object(start, "full_report", lambda *a: None), mock.patch.object(start.os.path, "exists", lambda p: False):
+            os.environ.pop(start.sandbox.ALLOW, None)
+            with self.assertRaises(SystemExit): start.main(["--report", "--unsafe-local-code"])   # no results: stops, but the flag is read first
+            self.assertEqual(os.environ.get(start.sandbox.ALLOW), "1")
 
     def test_waits_are_timed_with_a_fine_clock(self):
         """time.time() can return the same value twice on Windows, which used to end in a division by zero."""

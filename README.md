@@ -109,6 +109,19 @@ The tuning above was run separately, before `start.py` could tune. Later, `start
 
 The untuned agent and quality results are averages of two runs. This time reading got faster too, so the agent job took 26% less time. The settings it added were `-ub 1024 --n-cpu-moe 24 --moe-cache-mib 2560 --spec-type draft-mtp --spec-draft-n-max 2 -ctkd q8_0 -ctvd q8_0 --spec-draft-n-ubatch 32`.
 
+### Even faster with a separate draft model
+
+Later still, on the same computer, IQ1_M was tried with DFlash2, a small extra model that drafts ahead in place of the model's own MTP layer. It needs a newer llama.cpp (b13689) and one setting added to the draft file. Averages of four runs per job, on top of about 10,000 tokens of notes:
+
+| | MTP (b13171) | DFlash2 (b13689) |
+| --- | --- | --- |
+| Writing new code | 81 tokens/s | 101 tokens/s |
+| Planning | 83 tokens/s | 90 tokens/s |
+| Rewriting a file | 121 tokens/s | 150 tokens/s |
+| Reading | 1,394 tokens/s | 1,649 tokens/s |
+
+The gain held in a 118,000-token chat. Part of it comes from a sampling option that also helps MTP on the newer version. Adding `ngram-mod`, which reuses text already in the chat, then made small file edits about 29% faster (126 to 162 tokens/s). Quality and agent jobs weren't tested. The settings, all the runs and how to prepare the draft file are in [`examples/12gb-nvidia-dflash.md`](examples/12gb-nvidia-dflash.md).
+
 ## Example: eight models on an 8 GB card
 
 Measured on a different computer with an 8 GB NVIDIA card and 16 CPU threads, all with this version of the kit, before tuning. Every model moved part of itself to RAM to fit (`--n-cpu-moe` or `--n-cpu-ffn`). Writing and GPU memory are at the longest chat that passed.
@@ -209,12 +222,28 @@ Use the 35B for speed, or the 27B for quality if 26 to 40 tokens/s is enough. Th
 
 The full results, including all 15 setups that were tried, are in [`examples/20gb-nvidia.md`](examples/20gb-nvidia.md).
 
+### What `start.py` found by itself
+
+Later, `start.py` did the whole job on another cloud PC with the same card (llama.cpp b13368). It compared four other models, picked Qwen4 35B IQ4_XS and tuned it:
+
+| | Untuned | Tuned |
+| --- | --- | --- |
+| Writing, 128K chat | 50.3 tokens/s | 68.7 tokens/s |
+| Reading, 128K chat | 676 tokens/s | 1,604 tokens/s |
+| Agent job | 12 of 12 in 147 s | 12 of 12 in 78 s |
+| Quality | 53/54 | 51/54 |
+| GPU memory, 128K chat | 19,776 MiB | 19,368 MiB |
+
+The settings it added were `-ub 2048 --n-cpu-moe 12 --moe-cache-mib 1280 --spec-type draft-mtp --spec-draft-n-max 2 -ctkd q8_0 -ctvd q8_0 --spec-draft-n-ubatch 32`. This model is too big for the card, so some of its experts were in RAM even before tuning.
+
+It writes a little slower than the tuned Qwen3.6 35B above (68.7 against 79.1 tokens/s) but did better on quality: 44/44 without the coding tasks in its latest run, against 36/44. The coding tasks ran with no sandbox, because Docker doesn't work on this cloud PC. The full report is in [`examples/20gb-nvidia-start.md`](examples/20gb-nvidia-start.md).
+
 ## Run the tests yourself
 
 To choose the models yourself instead of using `start.py`, you need:
 
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) build `b13171` or newer, and one or more models in GGUF format
-- For the coding tasks: `bwrap` (bubblewrap) on Linux, or Docker or Podman. Without one, those 10 tasks are skipped.
+- For the coding tasks: `bwrap` (bubblewrap) on Linux, or Docker or Podman. Without one, those 10 tasks are skipped (see [Safety](#safety) for running them with no sandbox).
 
 Copy `bench/config.example.json` to `bench/config.json` and fill in the paths to llama-server and your models. Then, from the `bench` folder:
 
@@ -232,18 +261,18 @@ If it's interrupted, run the same command again and it carries on where it stopp
 | --- | --- |
 | Linux with an NVIDIA card | Every test was run here with a 35B model, on 8 GB and 12 GB cards |
 | Linux, CPU only | This version's scripts were tried here with a very small model |
-| Windows with an NVIDIA card | Every test was run with real models on a 16 GB card, and all but the coding tasks on a 20 GB card. See below. |
+| Windows with an NVIDIA card | Every test was run with real models on 16 GB and 20 GB cards. On the 20 GB card, the coding tasks ran with no sandbox. See below. |
 | Windows, other hardware | Passes its automatic tests with a fake model, but not yet tried with a real one |
 | AMD, Intel, Apple Silicon | Should work with the right llama.cpp build, but not yet tried with a real model |
 
-`start.py` is newer. It has done everything, from picking models to testing the tuned winner, on Linux with an RTX 3060. It has also picked, downloaded and tried real models on Linux without a graphics card. Its detection and model choice are also tested with simulated cards from 4 to 96 GB. It hasn't yet been tried with a real AMD or Intel card, or with real models on Windows or a Mac.
+`start.py` is newer. It has done everything, from picking models to testing the tuned winner, on Linux with an RTX 3060 and on Windows with an RTX A4500. It has also picked, downloaded and tried real models on Linux without a graphics card. Its detection and model choice are also tested with simulated cards from 4 to 96 GB. It hasn't yet been tried with a real AMD or Intel card, or with real models on a Mac.
 
 GPU memory is read automatically on NVIDIA, on AMD under Linux, and on most cards under Windows. Elsewhere, use your system's own tool. Reports from other hardware are welcome as issues: `bench/results/FULL-REPORT.md` is ready to paste once you have read it.
 
 ### On Windows
 
 - **NVIDIA cards:** before testing, open NVIDIA Control Panel > Manage 3D settings and set **CUDA - Sysmem Fallback Policy** to **Prefer No Sysmem Fallback**. Otherwise, a model that's too big can spill into normal memory and run very slowly instead of failing. The tests warn you if they notice this.
-- **Coding tasks** need Docker Desktop, running and set to Linux containers. Without it, they are skipped. `start.py` tests it once before testing starts, and keeps that answer for the whole run so that every model's quality is out of the same points. If Docker stops partway through, `start.py` stops and asks you to start it again.
+- **Coding tasks** need Docker Desktop, running and set to Linux containers. Without it, they are skipped. `start.py` tests it once before testing starts, and keeps that answer for the whole run so that every model's quality is out of the same points. If Docker stops partway through, `start.py` stops and asks you to start it again. Without Docker, `--unsafe-local-code` runs them with no sandbox: see [Safety](#safety).
 - **Commands:** use `python` or `py` if `python3` isn't found.
 - **Paths:** use forward slashes in `config.json`, such as `C:/Users/me/models/model.gguf`.
 - **Sleep:** turn it off while the tests run.
@@ -251,7 +280,10 @@ GPU memory is read automatically on NVIDIA, on AMD under Linux, and on most card
 ## Safety
 
 - The model server only accepts connections from your own computer.
-- Code written by a model runs in a sandbox with no network and no access to your files. If there is no sandbox, it doesn't run.
+- Code written by a model runs in a sandbox with no network and no access to your files. If there is no sandbox, it doesn't run, unless you ask for it:
+  - `start.py --unsafe-local-code` (or `LLMBENCH_ALLOW_UNSAFE_LOCAL=1` for `bench.py`) runs it on your computer **with no sandbox**, as you, with your network and your files. It is only used when no sandbox works, and it is never chosen on its own.
+  - It gets an empty environment (no keys or tokens), a temporary working folder, a time limit, and on Linux and macOS limits on CPU time and file size (and memory, on Linux). Everything it started is killed when it ends. These make an accident less likely, not impossible.
+  - Every run prints a warning, and the full report names the models whose coding tasks ran this way.
 - The agent test uses made-up files held in memory, so the model can't change anything on your disk.
 - `PROMPT.md` tells your agent to ask before using admin rights or editing existing settings. Agents can make mistakes, so read what it asks to run.
 
