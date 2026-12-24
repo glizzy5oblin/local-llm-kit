@@ -214,7 +214,7 @@ The full results, including all 15 setups that were tried, are in [`examples/20g
 To choose the models yourself instead of using `start.py`, you need:
 
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) build `b13171` or newer, and one or more models in GGUF format
-- For the coding tasks: `bwrap` (bubblewrap) on Linux, or Docker or Podman. Without one, those 10 tasks are skipped.
+- For the coding tasks: `bwrap` (bubblewrap) on Linux, or Docker or Podman. Without one, those 10 tasks are skipped (see [Safety](#safety) for running them with no sandbox).
 
 Copy `bench/config.example.json` to `bench/config.json` and fill in the paths to llama-server and your models. Then, from the `bench` folder:
 
@@ -243,7 +243,7 @@ GPU memory is read automatically on NVIDIA, on AMD under Linux, and on most card
 ### On Windows
 
 - **NVIDIA cards:** before testing, open NVIDIA Control Panel > Manage 3D settings and set **CUDA - Sysmem Fallback Policy** to **Prefer No Sysmem Fallback**. Otherwise, a model that's too big can spill into normal memory and run very slowly instead of failing. The tests warn you if they notice this.
-- **Coding tasks** need Docker Desktop, running and set to Linux containers. Without it, they are skipped. `start.py` tests it once before testing starts, and keeps that answer for the whole run so that every model's quality is out of the same points. If Docker stops partway through, `start.py` stops and asks you to start it again.
+- **Coding tasks** need Docker Desktop, running and set to Linux containers. Without it, they are skipped. `start.py` tests it once before testing starts, and keeps that answer for the whole run so that every model's quality is out of the same points. If Docker stops partway through, `start.py` stops and asks you to start it again. Without Docker, `--unsafe-local-code` runs them with no sandbox: see [Safety](#safety).
 - **Commands:** use `python` or `py` if `python3` isn't found.
 - **Paths:** use forward slashes in `config.json`, such as `C:/Users/me/models/model.gguf`.
 - **Sleep:** turn it off while the tests run.
@@ -251,7 +251,10 @@ GPU memory is read automatically on NVIDIA, on AMD under Linux, and on most card
 ## Safety
 
 - The model server only accepts connections from your own computer.
-- Code written by a model runs in a sandbox with no network and no access to your files. If there is no sandbox, it doesn't run.
+- Code written by a model runs in a sandbox with no network and no access to your files. If there is no sandbox, it doesn't run, unless you ask for it:
+  - `start.py --unsafe-local-code` (or `LLMBENCH_ALLOW_UNSAFE_LOCAL=1` for `bench.py`) runs it on your computer **with no sandbox**, as you, with your network and your files. It is only used when no sandbox works, and it is never chosen on its own.
+  - It gets an empty environment (no keys or tokens), a temporary working folder, a time limit, and on Linux and macOS limits on CPU time and file size (and memory, on Linux). Everything it started is killed when it ends. These make an accident less likely, not impossible.
+  - Every run prints a warning, and the full report names the models whose coding tasks ran this way.
 - The agent test uses made-up files held in memory, so the model can't change anything on your disk.
 - `PROMPT.md` tells your agent to ask before using admin rights or editing existing settings. Agents can make mistakes, so read what it asks to run.
 

@@ -706,6 +706,8 @@ def full_report(c, config):
     problems += [f"{m} didn't work when it was tried: {e}" for m, e in c.get("failed", {}).items()]
     no_code = [m for m in c["models"] if scores(m) and "code" not in scores(m)]
     if no_code: problems.append("The coding tasks were skipped for " + ", ".join(no_code) + ", so their quality is out of fewer points. " + upper(sandbox_problem(hw["os"]) or "a sandbox works now, so it didn't when they were tested, or they were skipped to match models tested earlier."))
+    unsafe = [m for m in names + abl if any(r.get("sandbox") == sandbox.UNSAFE for (a, t, _), rs in history().items() if a == m and t == "quality" for r in rs)]
+    if unsafe: problems.append("The coding tasks for " + ", ".join(unsafe) + " ran with no sandbox (--unsafe-local-code): model-written code ran on this computer as the user, with network and file access.")
     for m in names + abl:
         missing = [t for t in ("long", "lanes", "agent", "quality") if not any(k[:2] == (m, t) for k in history())]
         if missing: problems.append(f"{m}: {', '.join(missing)} not run")
@@ -744,6 +746,7 @@ def show_plan(ctx, plan, folder, fallback, have=None, gpu=0):
 
 def sandbox_problem(system):
     """Why the coding tasks would be skipped, or None. Quick, and downloads nothing: choose_sandbox() does the full test later."""
+    if sandbox.allowed(): return None   # --unsafe-local-code: they run, with or without a sandbox
     found = [t for t in ("bwrap", "docker", "podman") if shutil.which(t)]; windows = False
     for t in found:
         try:
@@ -754,9 +757,11 @@ def sandbox_problem(system):
             if t == "docker" and not p.returncode and p.stdout.strip() == "windows": windows = True
             elif not p.returncode: return None
         except (OSError, subprocess.TimeoutExpired): pass
-    if windows: return "Docker is set to Windows containers. To include them, switch it to Linux containers first: right-click the Docker icon in the taskbar."
-    if found: return f"{' and '.join(found)} {'is' if len(found) == 1 else 'are'} installed but not working. To include them, start or repair {'it' if len(found) == 1 else 'one of them'} first."
-    return "there is no sandbox to run model-written code in. To include them, " + ("install bubblewrap (bwrap), Docker or Podman first." if system == "linux" else "install Docker Desktop or Podman and start it first.")
+    if windows: return "Docker is set to Windows containers. To include them, switch it to Linux containers first: right-click the Docker icon in the taskbar." + UNSAFE_HINT
+    if found: return f"{' and '.join(found)} {'is' if len(found) == 1 else 'are'} installed but not working. To include them, start or repair {'it' if len(found) == 1 else 'one of them'} first." + UNSAFE_HINT
+    return "there is no sandbox to run model-written code in. To include them, " + ("install bubblewrap (bwrap), Docker or Podman first." if system == "linux" else "install Docker Desktop or Podman and start it first.") + UNSAFE_HINT
+
+UNSAFE_HINT = " Or add --unsafe-local-code to run them on this computer with no sandbox, as you, with your network and your files (not recommended)."
 
 def choose_sandbox(c, config, system):
     """Tests the sandbox once, as the coding tasks use it, and keeps that answer for the whole run, so that every model's quality is out of the same points."""
@@ -765,7 +770,8 @@ def choose_sandbox(c, config, system):
     now = sandbox.tool()
     if tested and not coded:
         if now: print(f"Note: the coding tasks are skipped for every model, because {', '.join(tested)} {'was' if len(tested) == 1 else 'were'} tested without them. "
-                      f"To add them for all, run `python3 bench/bench.py quality --redo --config {config}`, then this again.")
+                      f"To add them for all, run `python3 bench/bench.py quality --redo --config {config}`"
+                      + (f" with the environment variable {sandbox.ALLOW} set to 1, because there is no sandbox" if now == sandbox.UNSAFE else "") + ", then this again.")
         return "none"
     if coded and len(coded) == len(tested) and not now:
         sys.exit(f"The coding tasks ran for {', '.join(coded)}, but now {sandbox_problem(system) or 'the sandbox test fails. Run python3 bench/bench.py check to see why.'} "
@@ -793,8 +799,10 @@ def main(argv=None):
     ap.add_argument("--folder", default="~/local-llm", help="where engines and models go (default ~/local-llm)")
     ap.add_argument("--gpu-memory", type=float, metavar="GB", help="usable GPU memory, if it's detected wrongly; 0 means use the CPU")
     ap.add_argument("--server", help="use this llama-server instead of downloading one")
+    ap.add_argument("--unsafe-local-code", action="store_true", help="if no sandbox works, run the coding tasks' model-written code on this computer with no isolation (not recommended)")
     ap.add_argument("--report", action="store_true", help="only write bench/results/FULL-REPORT.md again, from the results so far"); a = ap.parse_args(argv)
     if a.count < 1: ap.error("--count must be at least 1")
+    if a.unsafe_local_code: os.environ[sandbox.ALLOW] = "1"   # bench.py inherits it; a real sandbox is still used if one works
     sys.stdout.reconfigure(errors="replace"); folder = os.path.abspath(os.path.expanduser(a.folder)); config = os.path.join(BENCH, "config.json"); c = None
     if os.path.exists(config):
         try:

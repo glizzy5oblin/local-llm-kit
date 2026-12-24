@@ -1,5 +1,5 @@
 """Runs the whole kit against a fake server. No model, GPU or extra packages needed:  python3 -m unittest discover tests -v"""
-import json, os, shutil, socket, subprocess, sys, tempfile, unittest
+import json, os, shutil, socket, subprocess, sys, tempfile, time, unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, os.path.join(ROOT, "bench"))
 from unittest import mock
@@ -93,9 +93,39 @@ class Kit(unittest.TestCase):
         for t in ("ANSWER: 25", "250", r"\boxed{25}", r"ANSWER: 3 \boxed{250}"): self.assertFalse(rcheck(t, "250"), t)
 
     def test_sandbox(self):
-        if not sandbox.tool(): self.skipTest("no sandbox here")
+        if sandbox.tool() in (None, sandbox.UNSAFE): self.skipTest("no sandbox here")
         self.assertEqual(quality.selftest(), [])
         self.assertFalse(sandbox.run("import socket; socket.create_connection(('1.1.1.1', 53), 3)")[0])
         self.assertFalse(sandbox.run(f"import os; assert os.path.exists({ROOT!r})")[0])
+
+    def test_unsafe_local_limits(self):
+        """No sandbox, but no secrets in its environment, its limits, and nothing it started is left running."""
+        run = lambda code, timeout=20: sandbox._run(sandbox.UNSAFE, code, timeout)
+        self.assertEqual("memory" in sandbox.WARNING, sys.platform.startswith("linux"))   # the warning only promises limits that are set
+        self.assertEqual(run("print('ok')"), (True, "ok\n"))
+        with mock.patch.dict(os.environ, LLMBENCH_TEST_SECRET="hunter2"):
+            ok, out = run("import os, sys; print(sorted(os.environ), os.getcwd() == os.environ['HOME'], sys.flags.isolated)")
+        self.assertTrue(ok, out); self.assertNotIn("LLMBENCH_TEST_SECRET", out); self.assertTrue(out.strip().endswith("True 1"), out)
+        self.assertFalse(run("raise SystemExit(3)")[0])
+        if os.name != "nt":
+            self.assertFalse(run("open('big', 'wb').write(b'x' * 60_000_000)")[0])   # file size limit
+            if sys.platform.startswith("linux"): self.assertFalse(run("x = bytearray(3_000_000_000)")[0])   # memory limit
+        d = tempfile.mkdtemp(prefix="kit-test-"); self.addCleanup(shutil.rmtree, d, True); pid = os.path.join(d, "pid")
+        child = f"import subprocess, sys, time; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); open({pid!r}, 'w').write(str(p.pid)); "
+        for code, timeout in ((child + "time.sleep(60)", 3), (child, 20)):   # killed at the timeout, and left behind by a run that ended
+            self.assertEqual(run(code, timeout)[0], timeout == 20)
+            with open(pid) as f: n = int(f.read())
+            for _ in range(50):
+                if not alive(n): break
+                time.sleep(.1)
+            self.assertFalse(alive(n), code)
+
+def alive(pid):
+    if os.name == "nt": return str(pid) in subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
+    try: os.kill(pid, 0)
+    except ProcessLookupError: return False
+    try:
+        with open(f"/proc/{pid}/stat") as f: return f.read().rsplit(")", 1)[1].split()[0] != "Z"   # a zombie has already ended
+    except OSError: return True   # no /proc (macOS), and os.kill found it
 
 if __name__ == "__main__": unittest.main()
