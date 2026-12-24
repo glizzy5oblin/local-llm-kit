@@ -209,6 +209,22 @@ Use the 35B for speed, or the 27B for quality if 26 to 40 tokens/s is enough. Th
 
 The full results, including all 15 setups that were tried, are in [`examples/20gb-nvidia.md`](examples/20gb-nvidia.md).
 
+### What `start.py` found by itself
+
+Later, `start.py` did the whole job on another cloud PC with the same card (llama.cpp b13368). It compared four other models, picked Qwen4 35B IQ4_XS and tuned it:
+
+| | Untuned | Tuned |
+| --- | --- | --- |
+| Writing, 128K chat | 50.3 tokens/s | 68.7 tokens/s |
+| Reading, 128K chat | 676 tokens/s | 1,604 tokens/s |
+| Agent job | 12 of 12 in 147 s | 12 of 12 in 78 s |
+| Quality | 53/54 | 51/54 |
+| GPU memory, 128K chat | 19,776 MiB | 19,368 MiB |
+
+The settings it added were `-ub 2048 --n-cpu-moe 12 --moe-cache-mib 1280 --spec-type draft-mtp --spec-draft-n-max 2 -ctkd q8_0 -ctvd q8_0 --spec-draft-n-ubatch 32`. This model is too big for the card, so some of its experts were in RAM even before tuning.
+
+It writes a little slower than the tuned Qwen3.6 35B above (68.7 against 79.1 tokens/s) but did better on quality: 44/44 without the coding tasks in its latest run, against 36/44. The coding tasks ran with no sandbox, because Docker doesn't work on this cloud PC. The full report is in [`examples/20gb-nvidia-start.md`](examples/20gb-nvidia-start.md).
+
 ## Run the tests yourself
 
 To choose the models yourself instead of using `start.py`, you need:
@@ -232,11 +248,11 @@ If it's interrupted, run the same command again and it carries on where it stopp
 | --- | --- |
 | Linux with an NVIDIA card | Every test was run here with a 35B model, on 8 GB and 12 GB cards |
 | Linux, CPU only | This version's scripts were tried here with a very small model |
-| Windows with an NVIDIA card | Every test was run with real models on a 16 GB card, and all but the coding tasks on a 20 GB card. See below. |
+| Windows with an NVIDIA card | Every test was run with real models on 16 GB and 20 GB cards. On the 20 GB card, the coding tasks ran with no sandbox. See below. |
 | Windows, other hardware | Passes its automatic tests with a fake model, but not yet tried with a real one |
 | AMD, Intel, Apple Silicon | Should work with the right llama.cpp build, but not yet tried with a real model |
 
-`start.py` is newer. It has done everything, from picking models to testing the tuned winner, on Linux with an RTX 3060. It has also picked, downloaded and tried real models on Linux without a graphics card. Its detection and model choice are also tested with simulated cards from 4 to 96 GB. It hasn't yet been tried with a real AMD or Intel card, or with real models on Windows or a Mac.
+`start.py` is newer. It has done everything, from picking models to testing the tuned winner, on Linux with an RTX 3060 and on Windows with an RTX A4500. It has also picked, downloaded and tried real models on Linux without a graphics card. Its detection and model choice are also tested with simulated cards from 4 to 96 GB. It hasn't yet been tried with a real AMD or Intel card, or with real models on a Mac.
 
 GPU memory is read automatically on NVIDIA, on AMD under Linux, and on most cards under Windows. Elsewhere, use your system's own tool. Reports from other hardware are welcome as issues: `bench/results/FULL-REPORT.md` is ready to paste once you have read it.
 

@@ -206,10 +206,10 @@ Merge these into the existing sections instead of adding duplicates. Finish with
 
 ## Lessons from earlier tests
 
-These come from four computers with NVIDIA cards, each tested with this kit. Use them to decide what to try, not as settings to copy: the best settings were different on every card.
+These come from five computers with NVIDIA cards, each tested with this kit. Use them to decide what to try, not as settings to copy: the best settings were different on every card.
 
 - **On the 8, 12 and 16 GB cards,** the best settings moved experts to RAM and kept the busiest ones in a cache on the card. Moving them with no cache, or one that was too small, was slower.
-- **On the 20 GB card,** everything fit, and the one setup tried with experts in RAM was much slower.
+- **On the 20 GB cards,** it depended on the model. When everything fit, the one setup tried with experts in RAM was much slower. For a bigger model that didn't fit, more experts in RAM with a cache, `-ub 2048` and drafting were best together.
 - **A bigger micro-batch can speed up reading a lot.** `-ub 1024` alone about doubled it for one model on the 16 GB card and one on the 20 GB card.
 - **Drafting depends on the card.** On one it only fit, and only paid off, once experts were in RAM with a cache. On another it wasn't worth using. Two tokens ahead was usually best.
 - **Every gain can have a cost.** Settings that made one chat write faster sometimes made reading, the agent job or several chats at once slower. Ask me whether I'll mostly read, mostly write or serve several chats.
@@ -219,7 +219,7 @@ These come from four computers with NVIDIA cards, each tested with this kit. Use
 - **A few quality points can be chance.** Rerun both versions before deciding that a setting hurt quality.
 - **Small files aren't always worse or safer.** A heavily compressed larger model beat less compressed smaller ones on two of the cards, and the smallest file on one of them used memory so fast that it couldn't open a chat longer than 32K.
 
-The models, settings and full results are in `examples/`: `8gb-nvidia.md`, `12gb-nvidia.md`, `16gb-nvidia.md` and `20gb-nvidia.md`. Open the one closest to this computer if you need details.
+The models, settings and full results are in `examples/`: `8gb-nvidia.md`, `12gb-nvidia.md`, `16gb-nvidia.md`, `20gb-nvidia.md` and `20gb-nvidia-start.md`. Open the one closest to this computer if you need details.
 
 ## Finish with
 
