@@ -82,14 +82,16 @@ The tuned model's 51/54 is an average that includes an earlier quality run. The 
 
 ## Final command
 
-### Maximum context (128K benchmark winner)
+### Maximum context (128K benchmark winner), now used every day
+The daily setup started at 96K (below) and was later raised to 128K (`131,072` tokens). At that length the tests used `19,368` of `20,470 MiB` VRAM, with `68.7 t/s` write and `1,604 t/s` read.
+
 Point apps at `http://127.0.0.1:8080/v1`:
 
 ```
 ~\local-llm\engines\llama-b13368-bin-win-cuda-13.5-x64\llama-server.exe -m ~\local-llm\models\unsloth--Qwen4-35B-A3B-GGUF\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -ngl 99 -fit off -fa on -ctk q8_0 -ctv q8_0 -no-kvu -b 2048 --cache-ram 2048 --jinja --min-p 0 -ub 2048 --n-cpu-moe 12 --moe-cache-mib 1280 --spec-type draft-mtp --spec-draft-n-max 2 -ctkd q8_0 -ctvd q8_0 --spec-draft-n-ubatch 32 -np 1 -c 131072 --host 127.0.0.1 --port 8080
 ```
 
-### Daily production profile (96K with extra VRAM headroom)
+### Earlier daily profile (96K with extra VRAM headroom)
 Uses `18,666` of `20,470 MiB` VRAM, with `72.8 t/s` write and `1,652 t/s` read verified at 96K (`98,304` tokens):
 
 ```
