@@ -102,9 +102,9 @@ class Kit(unittest.TestCase):
         """No sandbox, but no secrets in its environment, its limits, and nothing it started is left running."""
         run = lambda code, timeout=20: sandbox._run(sandbox.UNSAFE, code, timeout)
         self.assertEqual("memory" in sandbox.WARNING, sys.platform.startswith("linux"))   # the warning only promises limits that are set
-        self.assertEqual(run("print('ok')"), (True, "ok\n"))
+        ok, out = run("print('ok')"); self.assertEqual((ok, out.strip()), (True, "ok"))   # Windows ends the line with \r\n
         with mock.patch.dict(os.environ, LLMBENCH_TEST_SECRET="hunter2"):
-            ok, out = run("import os, sys; print(sorted(os.environ), os.getcwd() == os.environ['HOME'], sys.flags.isolated)")
+            ok, out = run("import os, sys; print(sorted(os.environ), os.path.samefile(os.getcwd(), os.environ['HOME']), sys.flags.isolated)")
         self.assertTrue(ok, out); self.assertNotIn("LLMBENCH_TEST_SECRET", out); self.assertTrue(out.strip().endswith("True 1"), out)
         self.assertFalse(run("raise SystemExit(3)")[0])
         if os.name != "nt":

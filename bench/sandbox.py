@@ -33,15 +33,33 @@ for n, v in (("RLIMIT_CPU", 15), ("RLIMIT_FSIZE", 50000000), ("RLIMIT_CORE", 0))
     except (AttributeError, ValueError, OSError): pass
 os.execv(sys.executable, [sys.executable, "-I", "t.py"])"""
 
-def _kill_all(p):
-    """Kills an UNSAFE run and what it started. Unix: its whole process group, also after the run itself has ended.
-    Windows: its process tree, which taskkill can only find while the run is alive. A process that detaches on purpose can survive."""
+def _job(p):
+    """Windows: puts a run that was started paused in a job, then lets it go on. Returns a function that closes the job, and Windows
+    then kills everything in it, also what a run that has already ended left behind. Raises OSError if that can't be set up."""
+    import ctypes as C
+    H, N, D, Q = C.c_void_p, C.c_size_t, C.c_uint32, C.c_int64
+    class Limits(C.Structure):   # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        _fields_ = [("process_time", Q), ("job_time", Q), ("flags", D), ("min_set", N), ("max_set", N), ("processes", D), ("affinity", N), ("priority", D), ("scheduling", D),
+                    ("io", Q * 6), ("process_memory", N), ("job_memory", N), ("peak_process", N), ("peak_job", N)]
+    k, nt = C.WinDLL("kernel32", use_last_error=True), C.WinDLL("ntdll")
+    k.CreateJobObjectW.restype, k.CreateJobObjectW.argtypes = H, [H, H]; k.SetInformationJobObject.argtypes = [H, C.c_int, H, D]
+    k.AssignProcessToJobObject.argtypes = [H, H]; k.CloseHandle.argtypes = [H]; nt.NtResumeProcess.argtypes = [H]
+    job, run, limits = k.CreateJobObjectW(None, None), int(p._handle), Limits(flags=0x2000)   # 0x2000: kill everything when the job is closed
+    if not job: raise C.WinError(C.get_last_error())
+    if not (k.SetInformationJobObject(job, 9, C.byref(limits), C.sizeof(limits)) and k.AssignProcessToJobObject(job, run)):
+        e = C.WinError(C.get_last_error()); k.CloseHandle(job); raise e
+    if nt.NtResumeProcess(run): k.CloseHandle(job); raise OSError("the run couldn't be started")
+    return lambda: k.CloseHandle(job)
+
+def _kill_all(p, close_job):
+    """Kills an UNSAFE run and what it started, also after the run itself has ended. Unix: its process group. Windows: its job.
+    A process that detaches on purpose can survive."""
     try:
-        if os.name == "nt":
-            if p.poll() is None: subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
-        else: os.killpg(p.pid, signal.SIGKILL)
+        if close_job: close_job()
+        elif os.name != "nt": os.killpg(p.pid, signal.SIGKILL)
     except OSError: pass
-    p.kill()
+    try: p.kill()
+    except OSError: pass   # Windows refuses this while the run is already ending
 
 def _run_unsafe(d, timeout):
     """No sandbox: an empty environment, so no keys or tokens reach the code, the temporary folder as its working folder,
@@ -49,12 +67,15 @@ def _run_unsafe(d, timeout):
     env = dict(HOME=d, USERPROFILE=d, TMPDIR=d, TEMP=d, TMP=d, LANG="C.UTF-8", PATH=os.path.dirname(sys.executable) if os.name == "nt" else "/usr/bin:/bin")
     if os.name == "nt":   # Python on Windows needs SYSTEMROOT to start
         env["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", r"C:\Windows")
-        cmd, kw = [sys.executable, "-I", "t.py"], dict(creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP)
+        cmd, kw = [sys.executable, "-I", "t.py"], dict(creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP | 4)   # 4: start paused, for _job()
     else: cmd, kw = [sys.executable, "-I", "-c", _LIMITS], dict(start_new_session=True)
     with subprocess.Popen(cmd, cwd=d, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kw) as p:   # closes the pipes
-        try: out, err = p.communicate(timeout=timeout)
+        close_job = None
+        try:
+            if os.name == "nt": close_job = _job(p)
+            out, err = p.communicate(timeout=timeout)
         except subprocess.TimeoutExpired: return False, "timeout"
-        finally: _kill_all(p)
+        finally: _kill_all(p, close_job)
     return p.returncode == 0, (out[-200:] + err[-400:]).decode("utf8", "replace")
 
 def _run(tool, code, timeout):
