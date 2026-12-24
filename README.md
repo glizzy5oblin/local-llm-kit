@@ -109,6 +109,19 @@ The tuning above was run separately, before `start.py` could tune. Later, `start
 
 The untuned agent and quality results are averages of two runs. This time reading got faster too, so the agent job took 26% less time. The settings it added were `-ub 1024 --n-cpu-moe 24 --moe-cache-mib 2560 --spec-type draft-mtp --spec-draft-n-max 2 -ctkd q8_0 -ctvd q8_0 --spec-draft-n-ubatch 32`.
 
+### Even faster with a separate draft model
+
+Later still, on the same computer, IQ1_M was tried with DFlash2, a small extra model that drafts ahead in place of the model's own MTP layer. It needs a newer llama.cpp (b13689) and one setting added to the draft file. Averages of four runs per job, on top of about 10,000 tokens of notes:
+
+| | MTP (b13171) | DFlash2 (b13689) |
+| --- | --- | --- |
+| Writing new code | 81 tokens/s | 101 tokens/s |
+| Planning | 83 tokens/s | 90 tokens/s |
+| Rewriting a file | 121 tokens/s | 150 tokens/s |
+| Reading | 1,394 tokens/s | 1,649 tokens/s |
+
+The gain held in a 118,000-token chat. Part of it comes from a sampling option that also helps MTP on the newer version. Adding `ngram-mod`, which reuses text already in the chat, then made small file edits about 29% faster (126 to 162 tokens/s). Quality and agent jobs weren't tested. The settings, all the runs and how to prepare the draft file are in [`examples/12gb-nvidia-dflash.md`](examples/12gb-nvidia-dflash.md).
+
 ## Example: eight models on an 8 GB card
 
 Measured on a different computer with an 8 GB NVIDIA card and 16 CPU threads, all with this version of the kit, before tuning. Every model moved part of itself to RAM to fit (`--n-cpu-moe` or `--n-cpu-ffn`). Writing and GPU memory are at the longest chat that passed.

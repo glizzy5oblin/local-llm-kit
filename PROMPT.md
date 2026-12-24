@@ -219,7 +219,7 @@ These come from five computers with NVIDIA cards, each tested with this kit. Use
 - **A few quality points can be chance.** Rerun both versions before deciding that a setting hurt quality.
 - **Small files aren't always worse or safer.** A heavily compressed larger model beat less compressed smaller ones on two of the cards, and the smallest file on one of them used memory so fast that it couldn't open a chat longer than 32K.
 
-The models, settings and full results are in `examples/`: `8gb-nvidia.md`, `12gb-nvidia.md`, `16gb-nvidia.md`, `20gb-nvidia.md` and `20gb-nvidia-start.md`. Open the one closest to this computer if you need details.
+The models, settings and full results are in `examples/`: `8gb-nvidia.md`, `12gb-nvidia.md`, `12gb-nvidia-dflash.md`, `16gb-nvidia.md`, `20gb-nvidia.md` and `20gb-nvidia-start.md`. Open the one closest to this computer if you need details.
 
 ## Finish with
 
