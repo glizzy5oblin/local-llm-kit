@@ -4,7 +4,7 @@ Machine: Linux, NVIDIA RTX 3060 12 GB (driver 620.85.02) with the monitor on int
 
 ## Summary
 
-DFlash2 with 3 guesses beat the tuned MTP setup on every job, with about the same GPU memory:
+DFlash2 with 3 guesses beat the tuned MTP setup on every one of these test jobs, with about the same GPU memory. **In an agent job on real files the gain was smaller: 10% less time in total, with writing 4% faster and reading 19% faster.** See [the agent job](#the-same-agent-job-on-four-setups).
 
 | | MTP (starting point) | DFlash2 | Change |
 | --- | --- | --- | --- |
@@ -20,10 +20,11 @@ DFlash2 with 3 guesses beat the tuned MTP setup on every job, with about the sam
 
 - **Reading a 118,000-token chat took 78 seconds instead of 93.** Both setups found all three hidden codes in it.
 - **Pictures work the same with both.** Each copied three lines of plain text from a picture correctly 6 out of 6 times. Both struggled with a short text in an ornate script font: MTP got it exactly right 1 time in 6, DFlash2 2 in 12. The MTP version was run on the processor for this check, without drafting.
-- **Part of the gain isn't DFlash2.** MTP on the newer llama.cpp with probabilistic draft sampling is close on code (95) and ahead on planning (94). DFlash2's own advantage is rewriting (150 against 123) and reading.
-- **Adding `ngram-mod` made small file edits about 29% faster** and changed nothing else. See [the hill climb](#follow-up-a-hill-climb-for-one-chat).
+- **Real text reads about 16% slower than the test notes,** and real use has a lot of reading. See [real use](#real-use). MTP read slower on real files too.
+- **Part of the gain isn't DFlash2.** MTP on the newer llama.cpp with probabilistic draft sampling is close on code (95) and ahead on planning (94). DFlash2's own advantage is rewriting (150 against 123) and reading. In the agent job, that MTP setup wrote faster than DFlash2 (99 against 92) and finished in nearly the same time (142 against 139 seconds).
+- **Adding `ngram-mod` made small file edits about 29% faster** and changed nothing else in the tests. It made no clear difference in the agent job or in real use. See [the hill climb](#follow-up-a-hill-climb-for-one-chat).
 - **The usual 7 guesses were too many here.** They slowed down new code and planning.
-- **Not tested:** answer quality, long agent jobs (only a single tool call), several chats at once with DFlash2, and hours of continuous use.
+- **Not tested:** answer quality, whether agent jobs are solved as well (only their speed), several chats at once with DFlash2, and hours of continuous use.
 
 ## Settings
 
@@ -211,6 +212,50 @@ This setup then replaced the MTP one on the computer's everyday server. One run 
 - **A tool call worked,** with valid arguments and a correct answer from the result. Three lines of text in a picture were copied correctly.
 - **Memory:** the highest GPU use was 11,479 MiB, with 452 MiB left. That's about 70 MiB more than in the 118K test above, so leave some room when tuning close to the limit.
 - **Reading looks slower in the edits** because the notes were already loaded, so only 758 to 1,717 new tokens were read, and short reads are slower per token.
+
+### Real use
+
+The first 40 requests from an agent app on this server, over 13 minutes, with chats of up to 87,520 tokens:
+
+| | Requests | Writing | Reading | Written tokens per second, reading time included |
+| --- | --- | --- | --- | --- |
+| Answers under 300 tokens | 21 | 87 | 1,280 | 20 |
+| Answers of 300 tokens or more | 19 | 91 | 1,237 | 78 |
+| All | 40 | 91 | 1,263 | 66 |
+
+- **Writing was close to the planning test (91) and a little under new code (97).** Single requests ranged from 68 to 124.
+- **Nothing reached the speeds of the rewriting and small edit tests.** No answer of 100 tokens or more was written faster than 105, so `ngram-mod` made no visible difference here.
+- **Reading was slower than in the tests:** 1,319 for reads of more than 4,000 tokens, against 1,625. It took 138 of the 500 seconds the server worked.
+
+The test notes are one sentence pattern repeated with different numbers. To see if that matters, the same server read 10,027 new tokens of each of these, in the order notes, code, documents, documents, code, notes:
+
+| Text | First | Second |
+| --- | --- | --- |
+| The kit's test notes | 1,664 | 1,661 |
+| Python source code | 1,392 | 1,380 |
+| This kit's own documents | 1,412 | 1,404 |
+
+So the reading speeds measured with the test notes, which is most of this page, are too high for real text, which read 15 to 17% slower. A likely reason is that varied text uses more different experts, so more of them have to be copied from RAM. About twice as much data went to the card with the code as with the notes, but not clearly more with the documents, so that isn't settled.
+
+### The same agent job on four setups
+
+The tests above are short jobs on repetitive notes. To see what's left of the gain in longer work, one job was recorded on the everyday server and then replayed on each setup. It has 7 tasks on this kit's own files (explain, write tests, find weaknesses, write a guide, add an option, sum up) in 22 steps, and the chat grows to 81,584 tokens. At every step each setup got exactly the same chat and wrote its own next answer of up to 500 tokens.
+
+| Setup | Writing (each run) | Reading | Guesses accepted | Whole job |
+| --- | --- | --- | --- | --- |
+| Starting point: b13171, MTP | 88.6 (89.8, 87.6) | 1,089 | 63% | 154 s |
+| b13689, MTP, probabilistic | 99.2 (99.0, 99.4) | 1,134 | 73% | 142 s |
+| b13689, MTP, probabilistic, `ngram-mod` | 96.5 (97.3, 95.6) | 1,136 | 62% | 143 s |
+| **b13689, DFlash2, `ngram-mod` (the final setup)** | 92.0 (91.5, 92.6) | 1,295 | 44% | 139 s |
+
+Two runs each. The first, second and fourth rows ran in mirrored order; the third was added afterwards. Reading counts the steps that read 4,000 tokens or more. Answers differ in length, so "whole job" is worked out for the same amount of writing and reading on every setup, from the speeds at each step.
+
+- **Against the starting point, the final setup took 10% less time.** Most of that is reading, which was 19% faster. Over the long answers, writing was about 8% faster (95% range 2 to 18%), far from the 24% in the new code test.
+- **Against MTP on the same llama.cpp, it's close to a tie:** 139 against 142 seconds. DFlash2 read 14% faster, MTP wrote 8% faster. Over the long answers alone, the difference in writing wasn't clear.
+- **DFlash2 was far ahead in one step,** where the model wrote out a file again right after writing it: 173 against 107 to 114 for the MTP setups. Without that step it wrote at 89, about the same as the starting point (87).
+- **`ngram-mod` didn't clearly change MTP:** 2% slower over the long answers, with a range from 7% slower to 3% faster.
+
+For a chat that reads a lot or prints files again, DFlash2 is the better choice. For mostly new text, MTP on b13689 with `--spec-draft-sampling probabilistic` is as good and needs no extra draft file.
 
 ## Before that: reading faster with MTP
 

@@ -120,7 +120,15 @@ Later still, on the same computer, IQ1_M was tried with DFlash2, a small extra m
 | Rewriting a file | 121 tokens/s | 150 tokens/s |
 | Reading | 1,394 tokens/s | 1,649 tokens/s |
 
-The gain held in a 118,000-token chat. Part of it comes from a sampling option that also helps MTP on the newer version. Adding `ngram-mod`, which reuses text already in the chat, then made small file edits about 29% faster (126 to 162 tokens/s). Quality and agent jobs weren't tested. The settings, all the runs and how to prepare the draft file are in [`examples/12gb-nvidia-dflash.md`](examples/12gb-nvidia-dflash.md).
+Those are short jobs on repetitive notes. In a 22-step agent job on real files, the gain was smaller:
+
+| | MTP (b13171) | MTP (b13689) | DFlash2 with `ngram-mod` (b13689) |
+| --- | --- | --- | --- |
+| Writing | 88.6 tokens/s | 99.2 tokens/s | 92.0 tokens/s |
+| Reading | 1,089 tokens/s | 1,134 tokens/s | 1,295 tokens/s |
+| Whole job | 154 s | 142 s | 139 s |
+
+So DFlash2 took 10% less time than the older MTP setup, but only about 2% less than MTP on the same llama.cpp with a sampling option that helps both. It's the better choice for reading a lot and for printing files again. `ngram-mod`, which reuses text already in the chat, made small file edits about 29% faster in a test (126 to 162 tokens/s), but made no clear difference in real use. Quality wasn't tested. The settings, all the runs and how to prepare the draft file are in [`examples/12gb-nvidia-dflash.md`](examples/12gb-nvidia-dflash.md).
 
 ## Example: eight models on an 8 GB card
 
